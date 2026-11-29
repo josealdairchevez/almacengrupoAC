@@ -648,6 +648,9 @@
         <div id="revIncidentSubBar" class="hidden flex-wrap items-center gap-1.5 pt-1"></div>
       </div>
 
+      <!-- Banner de cierre de OT al 100% (Fase 5 - Paso 1) -->
+      <div id="revCompleteBanner" class="hidden" aria-live="polite"></div>
+
       <!-- Lista interactiva de productos pendientes de la OT -->
       <div id="reversoList" class="grid grid-cols-1 lg:grid-cols-2 gap-3"></div>
 
@@ -1145,7 +1148,8 @@
       reversoProgress: 'alm_reverso_progress_v1',
       extraSobrantes: 'alm_extra_sobrantes_v1',
       feedbackEnabled: 'alm_feedback_enabled_v1',
-      revCompact: 'alm_rev_compact_v1'
+      revCompact: 'alm_rev_compact_v1',
+      pendingSync: 'alm_pending_sync_v1'   // Cambios de este equipo que la nube aún no confirma
     };
 
     const DAMAGE_REASONS = [
@@ -1964,7 +1968,15 @@ Reglas obligatorias:
         syncTimer: null,
         pendingSync: false,
         lastLocalWriteTs: 0,
-        clientId: 'cli_' + Math.random().toString(36).slice(2, 10)
+        clientId: 'cli_' + Math.random().toString(36).slice(2, 10),
+        pending: { ots: {}, meta: null }, // Cola de cambios sin confirmar (se guarda en localStorage)
+        inFlight: 0,
+        remoteIds: null,          // OTs vistas en la nube (null = aún no llega la primera lectura)
+        remoteFromCache: true,
+        remoteSeq: 0,
+        lastRemoteActive: null,
+        retryAuth: null,
+        repaired: {}              // OTs incompletas ya vueltas a subir en esta sesión
       }
     };
 
@@ -2334,6 +2346,7 @@ Reglas obligatorias:
       } catch (e) { state.otHistory = {}; }
 
       state.activeOtDocId = localStorage.getItem(STORAGE_KEYS.activeOtId) || sanitizeOtDocId(state.ot.ot);
+      loadPendingSync();
       try {
         const fb = localStorage.getItem(STORAGE_KEYS.feedbackEnabled);
         if (fb !== null) state.feedbackEnabled = fb === 'true';
@@ -2349,7 +2362,10 @@ Reglas obligatorias:
     }
 
     function getProgressForKey(key) {
-      const p = state.reversoProgress && state.reversoProgress[key];
+      return normalizeProgressEntry(state.reversoProgress && state.reversoProgress[key]);
+    }
+
+    function normalizeProgressEntry(p) {
       if (!p || typeof p !== 'object') {
         return { buenos: 0, danados: 0, faltanteConfirmado: false, motivo: '', nota: '' };
       }
@@ -2360,6 +2376,10 @@ Reglas obligatorias:
         motivo: String(p.motivo || ''),
         nota: String(p.nota || '')
       };
+    }
+
+    function hasProgressData(p) {
+      return Boolean(p.buenos || p.danados || p.faltanteConfirmado || p.motivo || p.nota);
     }
 
     // Evalúa los 4 estados finales + pendiente para cualquier ítem de la OT
@@ -2614,9 +2634,38 @@ Reglas obligatorias:
         delete state.graceVisibleKeys[key];
         delete state.graceTimers[key];
         if (state.activeTab === 'reverso') {
-          renderReversoView();
+          requestOtViewRender();
         }
       }, 1300);
+    }
+
+    // Repintado diferido: la lista no se reconstruye mientras hay un toque en curso (se
+    // perdería ese toque) ni mientras se escribe en una tarjeta (se cerraría el teclado).
+    const deferredRender = { queued: false, pressing: false, pressTimer: null, touchTimer: null };
+
+    function isTypingInCards() {
+      const el = document.activeElement;
+      if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return false;
+      return Boolean(el.offsetParent && el.closest('#reversoList, #reversoCompletedList, #incidentsContent'));
+    }
+
+    function requestOtViewRender() {
+      deferredRender.queued = true;
+      setTimeout(flushOtViewRender, 0);
+    }
+
+    function flushOtViewRender() {
+      if (!deferredRender.queued || deferredRender.pressing || isTypingInCards()) return;
+      deferredRender.queued = false;
+      if (state.activeTab === 'reverso') renderReversoView();
+      else if (state.activeTab === 'incidencias') renderIncidenciasView();
+    }
+
+    function setPointerPressing(pressing) {
+      clearTimeout(deferredRender.pressTimer);
+      deferredRender.pressing = pressing;
+      if (pressing) deferredRender.pressTimer = setTimeout(() => setPointerPressing(false), 3000);
+      else setTimeout(flushOtViewRender, 0);
     }
 
     function updateItemProgress(key, mutatorFn, options = {}) {
@@ -2636,11 +2685,15 @@ Reglas obligatorias:
         nextProg.faltanteConfirmado = false;
       }
 
-      const isEmpty = nextProg.buenos === 0 && nextProg.danados === 0 && !nextProg.faltanteConfirmado && !nextProg.motivo && !nextProg.nota;
+      const isEmpty = !hasProgressData(nextProg);
       if (isEmpty) {
         delete state.reversoProgress[key];
       } else {
         state.reversoProgress[key] = nextProg;
+      }
+      // Solo se anota para la nube lo que de verdad cambió (un "−" en cero no borra el conteo de otro equipo)
+      if (PROGRESS_FIELDS.some(f => prevProg[f] !== nextProg[f])) {
+        queueProgressChange(state.activeOtDocId, key, isEmpty ? null : nextProg);
       }
 
       const nextStatus = evaluateItemStatus(item, nextProg);
@@ -2832,8 +2885,108 @@ Reglas obligatorias:
       };
     }
 
+    // Fase 5 (Paso 1): Renderiza el banner de cierre cuando la OT alcanza el 100%
+    function renderReversoCompleteBanner(stats) {
+      const bannerEl = document.getElementById('revCompleteBanner');
+      if (!bannerEl) return;
+
+      const isComplete = Boolean(stats && stats.totalSkus > 0 && stats.pendingSkus === 0);
+      if (!isComplete) {
+        bannerEl.classList.add('hidden');
+        bannerEl.innerHTML = '';
+        return;
+      }
+
+      const otLabel = escapeHtml(state.ot.ot || 'Personalizada');
+      const otDate = escapeHtml(state.ot.fecha || '');
+      const hasIncidents = stats.totalIncidentBadge > 0;
+
+      const summaryPills = [
+        `<span class="px-2.5 py-1 rounded-lg bg-emerald-500/20 border border-emerald-400/60 text-emerald-100 font-mono text-[11px] font-extrabold">✓ ${stats.completeSkus} OK</span>`
+      ];
+
+      if (!hasIncidents) {
+        summaryPills.push(
+          `<span class="px-2.5 py-1 rounded-lg bg-cyan-500/15 border border-cyan-400/50 text-cyan-100 text-[11px] font-extrabold">✓ Sin incidencias — Todo conforme al ERP</span>`
+        );
+      } else {
+        if (stats.damagedSkus > 0) {
+          summaryPills.push(`<span class="px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-400/60 text-amber-200 font-mono text-[11px] font-extrabold">⚠ ${stats.damagedSkus} Dañados</span>`);
+        }
+        if (stats.missingSkus > 0) {
+          summaryPills.push(`<span class="px-2.5 py-1 rounded-lg bg-rose-500/20 border border-rose-400/60 text-rose-200 font-mono text-[11px] font-extrabold">− ${stats.missingSkus} Faltantes</span>`);
+        }
+        if (stats.surplusTotalWithExtra > 0) {
+          summaryPills.push(`<span class="px-2.5 py-1 rounded-lg bg-fuchsia-500/20 border border-fuchsia-400/60 text-fuchsia-200 font-mono text-[11px] font-extrabold">+ ${stats.surplusTotalWithExtra} Sobrantes</span>`);
+        }
+      }
+
+      const incBtnLabel = hasIncidents
+        ? `⚠ Revisar Incidencias (${stats.totalIncidentBadge})`
+        : '📋 Ver Reportes';
+
+      bannerEl.innerHTML = `
+        <div class="rounded-2xl border border-emerald-400/65 bg-gradient-to-br from-emerald-950/55 via-panel to-panel p-4 sm:p-5 space-y-3.5 shadow-lg shadow-emerald-500/10">
+          <div class="flex flex-wrap items-start justify-between gap-2.5">
+            <div class="space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="w-7 h-7 rounded-xl bg-emerald-500/25 border border-emerald-400/70 text-emerald-200 flex items-center justify-center shrink-0">
+                  <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4 4L19 7"/></svg>
+                </span>
+                <h3 class="text-sm sm:text-base font-extrabold text-emerald-100 tracking-tight">
+                  🎉 ¡OT ${otLabel} completada al 100%!
+                </h3>
+                ${otDate ? `<span class="font-mono text-[11px] text-emerald-200/80">${otDate}</span>` : ''}
+              </div>
+              <p class="text-xs text-slate-300">
+                <strong class="font-mono text-emerald-300">${stats.reviewedSkus}/${stats.totalSkus}</strong> SKUs verificados
+                <span class="text-slate-600 mx-1">·</span>
+                <strong class="font-mono text-cyan-200">${stats.totalCountedUnits.toLocaleString('es-PE')}</strong> / <span class="font-mono">${stats.totalMetaUnits.toLocaleString('es-PE')}</span> und. ERP
+              </p>
+            </div>
+            <span class="px-2.5 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/70 font-mono text-[11px] font-extrabold text-emerald-200">
+              100% LISTO
+            </span>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-1.5">
+            ${summaryPills.join('')}
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-1">
+            <button
+              type="button"
+              data-complete-action="whatsapp"
+              class="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 min-h-[42px] rounded-xl text-xs font-extrabold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-100 border border-emerald-400/65 cursor-pointer transition active:scale-95"
+            >💬 Copiar WhatsApp</button>
+            <button
+              type="button"
+              data-complete-action="email"
+              class="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 min-h-[42px] rounded-xl text-xs font-extrabold bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-100 border border-cyan-400/65 cursor-pointer transition active:scale-95"
+            >✉️ Copiar Correo</button>
+            <button
+              type="button"
+              data-complete-action="csv"
+              class="btn-gold-glow inline-flex items-center justify-center gap-1.5 px-3 py-2.5 min-h-[42px] rounded-xl text-xs font-extrabold cursor-pointer transition active:scale-95"
+            >📊 Exportar Excel (.CSV)</button>
+            <button
+              type="button"
+              data-complete-action="incidencias"
+              class="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 min-h-[42px] rounded-xl text-xs font-extrabold ${
+                hasIncidents
+                  ? 'bg-rose-500/20 hover:bg-rose-500/30 text-rose-100 border border-rose-400/65'
+                  : 'bg-slate-800/90 hover:bg-slate-700 text-slate-100 border border-slate-600'
+              } cursor-pointer transition active:scale-95"
+            >${incBtnLabel}</button>
+          </div>
+        </div>
+      `;
+      bannerEl.classList.remove('hidden');
+    }
+
     function renderReversoView() {
       const stats = updateIncidentMetrics();
+      renderReversoCompleteBanner(stats);
       document.getElementById('revOtTitle').textContent = state.ot.ot || 'Personalizada';
       document.getElementById('revOtDate').textContent = state.ot.fecha || '';
       document.getElementById('revReviewedSkus').textContent = stats.reviewedSkus;
@@ -3138,9 +3291,16 @@ Reglas obligatorias:
       const completedToggleLabel = document.getElementById('revCompletedToggleLabel');
       const completedChevron = document.getElementById('revCompletedChevron');
 
+      // Fase 5 (1B-2b): con la OT al 100% el banner de cierre ya felicita; no repetir avisos
+      const isOtComplete = stats.totalSkus > 0 && stats.pendingSkus === 0;
+
       if (!visible.length) {
         if (completedSectionEl) completedSectionEl.classList.add('hidden');
         if (completedListEl) completedListEl.innerHTML = '';
+        if (state.revOnlyPending && isOtComplete) {
+          listEl.innerHTML = '<p class="lg:col-span-2 text-center text-xs text-slate-400 py-2">Desactiva <strong>Solo pendientes</strong> si deseas consultar o editar los productos completados.</p>';
+          return;
+        }
         const allDoneMsg = state.revOnlyPending && stats.pendingSkus === 0
           ? '🎉 ¡Excelente! No quedan productos pendientes en esta OT.'
           : 'No se encontraron productos en la OT con ese filtro.';
@@ -3454,6 +3614,8 @@ Reglas obligatorias:
 
       if (pendingItems.length > 0) {
         listEl.innerHTML = pendingItems.map(renderCardHtml).join('');
+      } else if (isOtComplete) {
+        listEl.innerHTML = ''; // el acordeón de completados queda justo debajo del banner
       } else {
         listEl.innerHTML = `
           <div class="lg:col-span-2 rounded-2xl border border-emerald-500/35 bg-emerald-500/5 p-6 text-center space-y-1.5">
@@ -3563,6 +3725,7 @@ Reglas obligatorias:
       const area = document.getElementById('jsonInputArea');
       if (errEl) errEl.classList.add('hidden');
       if (area) area.value = '';
+      setImportArmed(false);
       document.getElementById('jsonModal').classList.remove('hidden');
       setTimeout(() => { if (area) area.focus(); }, 60);
     }
@@ -3571,14 +3734,30 @@ Reglas obligatorias:
       document.getElementById('jsonModal').classList.add('hidden');
     }
 
+    // Confirmación en 2 toques cuando la OT que se importa ya tiene conteo
+    function setImportArmed(armed) {
+      const btn = document.getElementById('btnSubmitJsonOt');
+      if (!btn) return;
+      btn.dataset.armed = armed ? 'true' : 'false';
+      btn.textContent = armed ? 'Confirmar importación' : 'Importar OT';
+    }
+
+    function showImportMessage(text, isWarning = false) {
+      const el = document.getElementById('jsonImportError');
+      if (!el) return;
+      el.textContent = text;
+      ['text-rose-400', 'bg-rose-500/10', 'border-rose-500/30'].forEach(c => el.classList.toggle(c, !isWarning));
+      ['text-amber-200', 'bg-amber-500/10', 'border-amber-400/50'].forEach(c => el.classList.toggle(c, isWarning));
+      el.classList.remove('hidden');
+    }
+
     function handleImportOtJson() {
       const errEl = document.getElementById('jsonImportError');
       const rawText = (document.getElementById('jsonInputArea').value || '').trim();
       errEl.classList.add('hidden');
 
       if (!rawText) {
-        errEl.textContent = 'Pega el código JSON de la OT antes de importar.';
-        errEl.classList.remove('hidden');
+        showImportMessage('Pega el código JSON de la OT antes de importar.');
         return;
       }
 
@@ -3603,10 +3782,55 @@ Reglas obligatorias:
         if (state.cloud.pendingSync) flushCloudOtSync();
 
         const newDocId = sanitizeOtDocId(otNumber);
+
+        // El conteo que ya tenía esta OT (en este equipo o en la nube) se conserva
+        const isSameAsActive = newDocId === state.activeOtDocId;
+        const cached = state.otHistory[newDocId] || {};
+        const priorProgress = (isSameAsActive ? state.reversoProgress : cached.progress) || {};
+        const priorExtras = (isSameAsActive ? state.extraSobrantes : cached.extraSobrantes) || [];
+
+        // Si es un "Respaldo JSON", trae su propio conteo y sobrantes
+        const backup = Array.isArray(parsed) ? {} : parsed;
+        const backupProgress = {};
+        if (backup.progress && typeof backup.progress === 'object' && !Array.isArray(backup.progress)) {
+          Object.entries(backup.progress).forEach(([k, v]) => {
+            const p = normalizeProgressEntry(v);
+            if (hasProgressData(p)) backupProgress[k] = p;
+          });
+        }
+        const backupExtras = (Array.isArray(backup.extraSobrantes) ? backup.extraSobrantes : [])
+          .filter(x => x && (x.codigo || x.nombre))
+          .map((x, i) => ({ ...x, id: x.id || `ext_imp_${Date.now()}_${i}` }));
+
+        const countedKeys = Object.keys(priorProgress).filter(k => hasProgressData(normalizeProgressEntry(priorProgress[k])));
+        const submitBtn = document.getElementById('btnSubmitJsonOt');
+        if ((countedKeys.length || priorExtras.length) && submitBtn.dataset.armed !== 'true') {
+          const what = [
+            countedKeys.length ? `${countedKeys.length} producto(s) contado(s)` : '',
+            priorExtras.length ? `${priorExtras.length} sobrante(s) fuera de OT` : ''
+          ].filter(Boolean).join(' y ');
+          const newKeys = new Set(enrichedItems.map(it => it.key));
+          const missing = countedKeys.filter(k => !newKeys.has(k)).length;
+          const backupCount = Object.keys(backupProgress).length;
+          let msg = `La OT ${otNumber} ya tiene ${what}. `;
+          msg += backupCount
+            ? `Este respaldo trae el conteo de ${backupCount} producto(s) y reemplazará el actual de esos productos; lo demás se conserva.`
+            : 'Al importar se actualiza la lista y se conserva ese conteo (para empezar de cero usa ↺ Reiniciar después).';
+          if (missing) msg += ` Ojo: ${missing} producto(s) contado(s) no están en la lista nueva.`;
+          showImportMessage(`${msg} Toca «Confirmar importación» para continuar.`, true);
+          setImportArmed(true);
+          return;
+        }
+        setImportArmed(false);
+
+        const progress = { ...cloneJson(priorProgress), ...backupProgress };
+        const extrasById = new Map(cloneJson(priorExtras).map(x => [x.id || x, x]));
+        backupExtras.forEach(x => extrasById.set(x.id, x));
+
         state.activeOtDocId = newDocId;
         state.ot = { ot: otNumber, fecha: otDate, items: enrichedItems };
-        state.reversoProgress = {};
-        state.extraSobrantes = [];
+        state.reversoProgress = progress;
+        state.extraSobrantes = Array.from(extrasById.values());
         state.reversoDamageOpen = {};
         clearAllGraceTimers();
         state.revSearch = '';
@@ -3624,6 +3848,9 @@ Reglas obligatorias:
         if (revSearchEl) revSearchEl.value = '';
         if (revQtyEl) revQtyEl.value = '';
 
+        queueFullOt(newDocId);
+        Object.entries(backupProgress).forEach(([k, v]) => queueProgressChange(newDocId, k, v));
+        backupExtras.forEach(x => queueExtraChange(newDocId, x.id, x));
         persistActiveOtLocally();
         scheduleCloudSyncOt(true);
         syncMetaToCloud();
@@ -3631,16 +3858,17 @@ Reglas obligatorias:
         updateIncidentMetrics();
         closeJsonModal();
         switchTab('reverso');
-        showToast(`OT ${otNumber} importada (${enrichedItems.length} SKUs)`);
+        const keptCount = enrichedItems.filter(it => hasProgressData(getProgressForKey(it.key))).length;
+        showToast(`OT ${otNumber} importada (${enrichedItems.length} SKUs${keptCount ? `, ${keptCount} con conteo` : ''})`);
       } catch (err) {
-        errEl.textContent = `Error al leer JSON: ${err.message || 'Formato inválido'}`;
-        errEl.classList.remove('hidden');
+        setImportArmed(false);
+        showImportMessage(`Error al leer JSON: ${err.message || 'Formato inválido'}`);
       }
     }
 
     // ==================== 10. PERSISTENCIA LOCAL, NUBE FIRESTORE E HISTORIAL ====================
-    function buildOtDocPayload() {
-      const plainItems = state.ot.items.map(it => ({
+    function plainOtItems() {
+      return state.ot.items.map(it => ({
         codigo: it.codigo,
         nombre: it.nombre,
         presentacion: it.presentacion,
@@ -3649,11 +3877,14 @@ Reglas obligatorias:
         linea: it.linea,
         zone: it.zone
       }));
+    }
+
+    function buildOtDocPayload() {
       return {
         docId: state.activeOtDocId,
         ot: state.ot.ot,
         fecha: state.ot.fecha,
-        items: plainItems,
+        items: plainOtItems(),
         progress: state.reversoProgress,
         extraSobrantes: state.extraSobrantes,
         updatedAt: Date.now(),
@@ -3692,26 +3923,182 @@ Reglas obligatorias:
       saveLocalHistoryCache();
     }
 
-    function applyOtDocToActiveState(docData, docId, options = {}) {
-      if (!docData || !Array.isArray(docData.items)) return;
-      state.activeOtDocId = docId || docData.docId || sanitizeOtDocId(docData.ot);
-      state.ot = {
-        ot: String(docData.ot || 'Personalizada'),
-        fecha: String(docData.fecha || ''),
-        items: docData.items.map((it, idx) => enrichOtItem(it, idx))
+    // ==================== 10A. COLA DE CAMBIOS PENDIENTES (NO PERDER CONTEOS) ====================
+    // Cada cambio de este equipo queda anotado aquí y en localStorage hasta que Firestore
+    // lo confirme. A la nube solo viaja lo que cambió, así dos equipos no se pisan.
+    const PROGRESS_FIELDS = ['buenos', 'danados', 'faltanteConfirmado', 'motivo', 'nota'];
+
+    function cloneJson(value) {
+      return JSON.parse(JSON.stringify(value));
+    }
+
+    function hasUnsentPending() {
+      const unsent = w => Boolean(w && !w.sent);
+      const p = state.cloud.pending;
+      if (unsent(p.meta)) return true;
+      return Object.values(p.ots).some(e =>
+        unsent(e.removed) || unsent(e.reset) || unsent(e.full) ||
+        Object.values(e.progress).some(unsent) || Object.values(e.extras).some(unsent)
+      );
+    }
+
+    function savePendingSync() {
+      const p = state.cloud.pending;
+      Object.keys(p.ots).forEach(docId => {
+        const e = p.ots[docId];
+        if (!e.removed && !e.reset && !e.full && !Object.keys(e.progress).length && !Object.keys(e.extras).length) {
+          delete p.ots[docId];
+        }
+      });
+      state.cloud.pendingSync = hasUnsentPending();
+      try {
+        if (p.meta || Object.keys(p.ots).length) localStorage.setItem(STORAGE_KEYS.pendingSync, JSON.stringify(p));
+        else localStorage.removeItem(STORAGE_KEYS.pendingSync);
+      } catch (err) {}
+    }
+
+    function loadPendingSync() {
+      // Lo que se envió en una sesión anterior sin confirmación se vuelve a enviar
+      const asUnsent = w => {
+        if (!w || typeof w !== 'object') return null;
+        delete w.sent;
+        return w;
       };
-      state.reversoProgress = (docData.progress && typeof docData.progress === 'object')
-        ? { ...docData.progress }
-        : {};
-      state.extraSobrantes = Array.isArray(docData.extraSobrantes)
-        ? docData.extraSobrantes.map(e => ({ ...e }))
-        : [];
+      try {
+        const raw = localStorage.getItem(STORAGE_KEYS.pendingSync);
+        const saved = raw ? JSON.parse(raw) : null;
+        if (saved && typeof saved === 'object') {
+          const ots = {};
+          Object.entries(saved.ots || {}).forEach(([docId, e]) => {
+            if (!e || typeof e !== 'object') return;
+            const entry = { removed: asUnsent(e.removed), reset: asUnsent(e.reset), full: asUnsent(e.full), progress: {}, extras: {} };
+            Object.entries(e.progress || {}).forEach(([k, w]) => { if (asUnsent(w)) entry.progress[k] = w; });
+            Object.entries(e.extras || {}).forEach(([k, w]) => { if (asUnsent(w)) entry.extras[k] = w; });
+            ots[docId] = entry;
+          });
+          state.cloud.pending = { ots, meta: asUnsent(saved.meta) };
+        }
+      } catch (err) {}
+      state.cloud.pendingSync = hasUnsentPending();
+    }
+
+    function pendingForOt(docId) {
+      const ots = state.cloud.pending.ots;
+      if (!ots[docId]) ots[docId] = { removed: null, reset: null, full: null, progress: {}, extras: {} };
+      return ots[docId];
+    }
+
+    // value = null significa "borrar en la nube"
+    function queueProgressChange(docId, key, value) {
+      pendingForOt(docId).progress[key] = { v: value ? cloneJson(value) : null };
+      savePendingSync();
+    }
+
+    function queueExtraChange(docId, id, value) {
+      pendingForOt(docId).extras[id] = { v: value ? cloneJson(value) : null };
+      savePendingSync();
+    }
+
+    // Lista completa de la OT activa (importación o primera subida)
+    function queueFullOt(docId) {
+      pendingForOt(docId).full = { v: { ot: state.ot.ot, fecha: state.ot.fecha, items: plainOtItems() } };
+      savePendingSync();
+    }
+
+    function queueProgressReset(docId) {
+      const entry = pendingForOt(docId);
+      entry.reset = {};
+      entry.progress = {};
+      savePendingSync();
+    }
+
+    function queueOtRemoval(docId) {
+      state.cloud.pending.ots[docId] = { removed: {}, reset: null, full: null, progress: {}, extras: {} };
+      savePendingSync();
+    }
+
+    // Une la lista extraSobrantes (formato anterior) con el mapa extraById (un registro por sobrante)
+    function mergeExtras(docData) {
+      const byId = new Map();
+      (Array.isArray(docData.extraSobrantes) ? docData.extraSobrantes : []).forEach(x => {
+        if (x) byId.set(x.id || x, x);
+      });
+      const map = docData.extraById && typeof docData.extraById === 'object' ? docData.extraById : {};
+      Object.keys(map).forEach(id => {
+        if (!map[id] || map[id].deleted) { byId.delete(id); return; }
+        const { deleted, ...extra } = map[id];
+        byId.set(id, { ...extra, id });
+      });
+      return Array.from(byId.values());
+    }
+
+    // Coloca encima de los datos recibidos lo que este equipo todavía no logró confirmar
+    function overlayPending(docId, docData) {
+      const entry = state.cloud.pending.ots[docId];
+      const doc = entry && entry.removed ? { docId } : { ...docData };
+      let progress = { ...(doc.progress || {}) };
+      const extras = new Map(mergeExtras(doc).map(x => [x.id || x, x]));
+      delete doc.extraById;
+      if (entry) {
+        if (entry.reset) progress = {};
+        if (entry.full) Object.assign(doc, entry.full.v);
+        Object.entries(entry.progress).forEach(([key, w]) => {
+          if (w.v) progress[key] = { ...w.v };
+          else delete progress[key];
+        });
+        Object.entries(entry.extras).forEach(([id, w]) => {
+          if (w.v) extras.set(id, { ...w.v });
+          else extras.delete(id);
+        });
+      }
+      doc.progress = progress;
+      doc.extraSobrantes = Array.from(extras.values());
+      return doc;
+    }
+
+    // Huella del contenido de una OT: solo se repinta si algo cambió de verdad
+    function otContentSignature(docData) {
+      const items = (docData.items || []).map((it, idx) => {
+        const x = enrichOtItem(it, idx);
+        return [x.codigo, x.nombre, x.presentacion, x.meta, x.posicion, x.linea, x.zone];
+      });
+      const progress = Object.keys(docData.progress || {}).sort()
+        .map(k => [k, normalizeProgressEntry(docData.progress[k])])
+        .filter(([, p]) => hasProgressData(p));
+      const extras = (docData.extraSobrantes || [])
+        .map(x => [String(x.id), x.codigo, x.nombre, x.presentacion, x.posicion, x.linea, x.zone, Number(x.cantidad) || 0, x.nota || ''])
+        .sort((a, b) => a[0].localeCompare(b[0]));
+      return JSON.stringify([String(docData.ot || ''), String(docData.fecha || ''), items, progress, extras]);
+    }
+
+    // Aplica a la OT activa lo que llegó de la nube, respetando lo pendiente de este equipo
+    function applyRemoteActive(remoteData) {
+      if (!remoteData || remoteData.docId !== state.activeOtDocId) return;
+      const merged = overlayPending(state.activeOtDocId, remoteData);
+      if (!Array.isArray(merged.items)) return;
+      if (otContentSignature(merged) === otContentSignature(buildOtDocPayload())) return;
+      applyOtDocToActiveState(remoteData, state.activeOtDocId, { deferRender: true });
+    }
+
+    function applyOtDocToActiveState(docData, docId, options = {}) {
+      if (!docData) return;
+      const targetId = docId || docData.docId || sanitizeOtDocId(docData.ot);
+      const data = overlayPending(targetId, docData);
+      if (!Array.isArray(data.items)) return;
+      state.activeOtDocId = targetId;
+      state.ot = {
+        ot: String(data.ot || 'Personalizada'),
+        fecha: String(data.fecha || ''),
+        items: data.items.map((it, idx) => enrichOtItem(it, idx))
+      };
+      state.reversoProgress = { ...data.progress };
+      state.extraSobrantes = data.extraSobrantes.map(e => ({ ...e }));
 
       try {
         localStorage.setItem(STORAGE_KEYS.activeOt, JSON.stringify({
           ot: state.ot.ot,
           fecha: state.ot.fecha,
-          items: docData.items
+          items: data.items
         }));
         localStorage.setItem(STORAGE_KEYS.activeOtId, state.activeOtDocId);
         localStorage.setItem(STORAGE_KEYS.reversoProgress, JSON.stringify(state.reversoProgress));
@@ -3720,7 +4107,9 @@ Reglas obligatorias:
 
       updateOtHeaderBadges();
       updateIncidentMetrics();
-      if (!options.skipRender) {
+      if (options.deferRender) {
+        requestOtViewRender();
+      } else if (!options.skipRender) {
         if (state.activeTab === 'reverso') renderReversoView();
         if (state.activeTab === 'incidencias') renderIncidenciasView();
       }
@@ -3761,40 +4150,135 @@ Reglas obligatorias:
     }
 
     function syncMetaToCloud() {
-      if (!state.cloud.db || !state.cloud.ready) return;
+      state.cloud.pending.meta = {};
+      savePendingSync();
+      flushMetaToCloud();
+    }
+
+    // Firestore no admite listas dentro de listas: los productos nuevos viajan como objetos
+    function customRowToDoc(r) {
+      if (!Array.isArray(r) || r.length < 3) return null;
+      const posicion = String(r[2] || '');
+      const linea = String(r[3] || posicion.charAt(0) || 'Z');
+      return { codigo: String(r[0] || ''), articulo: String(r[1] || ''), posicion, linea, zone: String(r[4] || getZoneForLine(linea)) };
+    }
+
+    function customDocToRow(p) {
+      if (Array.isArray(p)) return p.length >= 3 ? p : null;
+      return p && p.codigo && p.posicion ? [p.codigo, p.articulo, p.posicion, p.linea, p.zone] : null;
+    }
+
+    // Envía una escritura y borra sus anotaciones solo cuando la nube la confirma
+    function sendPending(write, slots) {
+      const claimed = slots.map(([bag, name]) => [bag, name, bag[name]]);
+      claimed.forEach(([, , w]) => { w.sent = true; });
+      const seqAtSend = state.cloud.remoteSeq;
+      state.cloud.inFlight += 1;
       state.cloud.lastLocalWriteTs = Date.now();
-      state.cloud.db.collection('almacen_meta').doc('config').set({
-        activeOtDocId: state.activeOtDocId,
-        customProducts: loadCustomProducts(),
-        updatedAt: Date.now(),
-        updatedBy: state.cloud.clientId
-      }, { merge: true }).catch(err => {
-        console.warn('[Firestore meta]', err);
+      state.cloud.pendingSync = hasUnsentPending();
+      if (navigator.onLine) setCloudStatus('syncing');
+
+      let promise;
+      try { promise = write(); } catch (err) { promise = Promise.reject(err); }
+
+      promise.then(() => {
+        state.cloud.inFlight -= 1;
+        claimed.forEach(([bag, name, w]) => { if (bag[name] === w) delete bag[name]; });
+        savePendingSync();
+        if (!state.cloud.inFlight) setCloudStatus(navigator.onLine ? 'online' : 'offline');
+        // Si llegaron datos mientras había cambios sin confirmar, ahora se aplican tal cual
+        if (state.cloud.remoteSeq > seqAtSend) applyRemoteActive(state.cloud.lastRemoteActive);
+      }, err => {
+        state.cloud.inFlight -= 1;
+        claimed.forEach(([, , w]) => { w.sent = false; });
+        savePendingSync();
+        console.warn('[Firestore sync]', err);
+        setCloudStatus(navigator.onLine ? 'error' : 'offline');
       });
+    }
+
+    function flushMetaToCloud() {
+      const p = state.cloud.pending;
+      if (!p.meta || p.meta.sent || !state.cloud.db || !state.cloud.ready) return;
+      sendPending(() => {
+        const data = { activeOtDocId: state.activeOtDocId, updatedAt: Date.now(), updatedBy: state.cloud.clientId };
+        const rows = loadCustomProducts().map(customRowToDoc).filter(Boolean);
+        // arrayUnion suma sin borrar los productos que agregaron otros equipos
+        if (rows.length) data.customProducts = firebase.firestore.FieldValue.arrayUnion(...rows);
+        return state.cloud.db.collection('almacen_meta').doc('config').set(data, { merge: true });
+      }, [[p, 'meta']]);
+    }
+
+    // Sube a una OT solo lo anotado como pendiente
+    function flushOtPending(docId) {
+      const entry = state.cloud.pending.ots[docId];
+      if (!entry) return;
+      const ref = state.cloud.db.collection('almacen_ots').doc(docId);
+      const FieldValue = firebase.firestore.FieldValue;
+
+      if (entry.removed && !entry.removed.sent) sendPending(() => ref.delete(), [[entry, 'removed']]);
+
+      const full = Boolean(entry.full && !entry.full.sent);
+      const reset = Boolean(entry.reset && !entry.reset.sent);
+      const keys = Object.keys(entry.progress).filter(k => !entry.progress[k].sent);
+      const ids = Object.keys(entry.extras).filter(id => !entry.extras[id].sent);
+      if (!full && !reset && !keys.length && !ids.length) return;
+
+      const local = docId === state.activeOtDocId ? buildOtDocPayload() : state.otHistory[docId];
+      const header = entry.full ? entry.full.v : local;
+      const missing = !state.cloud.remoteIds.has(docId);
+      // El servidor confirma que la OT no existe (nueva o borrada en otro equipo): se sube completa
+      const recreate = missing && !state.cloud.remoteFromCache && Boolean(local);
+      const stamp = { docId, updatedAt: Date.now(), updatedBy: state.cloud.clientId };
+
+      if (reset) {
+        sendPending(() => ref.set({ ...stamp, progress: FieldValue.delete() }, { merge: true }), [[entry, 'reset']]);
+      }
+
+      const data = { ...stamp };
+      if ((full || missing) && header && Array.isArray(header.items)) {
+        data.ot = String(header.ot || '');
+        data.fecha = String(header.fecha || '');
+        data.items = cloneJson(header.items);
+      }
+
+      const progress = recreate ? cloneJson(local.progress || {}) : {};
+      keys.forEach(k => {
+        const v = entry.progress[k].v;
+        progress[k] = v ? cloneJson(v) : FieldValue.delete();
+      });
+      // Nunca enviar progress:{} (con merge, un mapa vacío borra todo el conteo de la nube)
+      if (Object.keys(progress).length) data.progress = progress;
+
+      const extras = {};
+      // deleted:false explícito: con merge, un sobrante restaurado debe anular la marca de borrado anterior
+      const liveExtra = x => ({ ...cloneJson(x), deleted: false });
+      if (recreate) (local.extraSobrantes || []).forEach(x => { if (x && x.id) extras[x.id] = liveExtra(x); });
+      ids.forEach(id => {
+        const v = entry.extras[id].v;
+        extras[id] = v ? liveExtra(v) : { deleted: true };
+      });
+      if (Object.keys(extras).length) {
+        data.extraById = extras;
+        if (local) data.extraSobrantes = cloneJson(local.extraSobrantes || []); // equipos sin actualizar
+      }
+
+      const slots = keys.map(k => [entry.progress, k]).concat(ids.map(id => [entry.extras, id]));
+      if (full) slots.push([entry, 'full']);
+      if (slots.length || data.items) sendPending(() => ref.set(data, { merge: true }), slots);
     }
 
     function flushCloudOtSync() {
       clearTimeout(state.cloud.syncTimer);
       state.cloud.syncTimer = null;
-      state.cloud.pendingSync = false;
+      // Si la nube aún no está lista, los cambios quedan guardados en el equipo
       if (!state.cloud.db || !state.cloud.ready) return;
-
-      const payload = buildOtDocPayload();
-      state.cloud.lastLocalWriteTs = Date.now();
-      if (navigator.onLine) setCloudStatus('syncing');
-
-      state.cloud.db.collection('almacen_ots').doc(state.activeOtDocId).set(payload, { merge: true })
-        .then(() => {
-          setCloudStatus(navigator.onLine ? 'online' : 'offline');
-        })
-        .catch(err => {
-          console.warn('[Firestore sync OT]', err);
-          setCloudStatus(navigator.onLine ? 'error' : 'offline');
-        });
+      flushMetaToCloud();
+      if (!state.cloud.remoteIds) return; // espera la primera lectura de la nube
+      Object.keys(state.cloud.pending.ots).forEach(docId => flushOtPending(docId));
     }
 
     function scheduleCloudSyncOt(immediate = false) {
-      state.cloud.pendingSync = true;
       clearTimeout(state.cloud.syncTimer);
       if (immediate) {
         flushCloudOtSync();
@@ -3815,78 +4299,120 @@ Reglas obligatorias:
         db.enablePersistence({ synchronizeTabs: true }).catch(() => {});
 
         const startListeners = () => {
+          if (state.cloud.ready) return;
           state.cloud.db = db;
           state.cloud.ready = true;
           setCloudStatus(navigator.onLine ? 'online' : 'offline');
+          flushMetaToCloud();
 
           // 1) Escuchar metadatos globales (productos nuevos del Buscador)
+          let metaChecked = false;
           db.collection('almacen_meta').doc('config').onSnapshot(snap => {
-            if (!snap.exists) return;
-            const data = snap.data() || {};
-            if (data.updatedBy === state.cloud.clientId) return;
-            if (Array.isArray(data.customProducts) && data.customProducts.length) {
-              try {
-                const localCustom = loadCustomProducts();
-                const merged = new Map();
-                [...localCustom, ...data.customProducts].forEach(r => {
-                  if (Array.isArray(r) && r.length >= 3) merged.set(`${r[0]}__${r[2]}`, r);
-                });
-                localStorage.setItem(STORAGE_KEYS.customCatalog, JSON.stringify(Array.from(merged.values())));
-                buildCatalog();
-                renderZoneButtons();
-                renderLineButtons();
-                if (state.activeTab === 'buscador') renderCatalogResults();
-              } catch (e) {}
+            const data = (snap.exists && snap.data()) || {};
+            const remoteRows = (Array.isArray(data.customProducts) ? data.customProducts : []).map(customDocToRow).filter(Boolean);
+            // Productos guardados en este equipo que nunca llegaron a la nube: se suben (una vez)
+            if (!metaChecked) {
+              metaChecked = true;
+              const remoteKeys = new Set(remoteRows.map(r => `${r[0]}__${r[2]}`));
+              if (loadCustomProducts().some(r => Array.isArray(r) && !remoteKeys.has(`${r[0]}__${r[2]}`))) syncMetaToCloud();
             }
+            if (!remoteRows.length) return;
+            try {
+              const localCustom = loadCustomProducts();
+              // Si este equipo tiene un cambio sin subir, su versión manda
+              const ordered = state.cloud.pending.meta ? [...remoteRows, ...localCustom] : [...localCustom, ...remoteRows];
+              const merged = new Map();
+              ordered.forEach(r => {
+                if (Array.isArray(r) && r.length >= 3) merged.set(`${r[0]}__${r[2]}`, r);
+              });
+              const next = JSON.stringify(Array.from(merged.values()));
+              if (next === JSON.stringify(localCustom)) return;
+              localStorage.setItem(STORAGE_KEYS.customCatalog, next);
+              buildCatalog();
+              renderZoneButtons();
+              renderLineButtons();
+              if (state.activeTab === 'buscador') renderCatalogResults();
+            } catch (e) {}
           }, err => console.warn('[Firestore meta listener]', err));
 
           // 2) Escuchar colección completa de OTs diarias
           db.collection('almacen_ots').onSnapshot(snapshot => {
+            // Un documento sin "items" está incompleto: cuenta como inexistente al subir
+            state.cloud.remoteIds = new Set(snapshot.docs.filter(d => Array.isArray((d.data() || {}).items)).map(d => d.id));
+            state.cloud.remoteFromCache = Boolean(snapshot.metadata && snapshot.metadata.fromCache);
+            state.cloud.remoteSeq += 1;
+
             if (snapshot.empty) {
-              if (!state.cloud.seeded) {
+              // Subir la OT local solo si el SERVIDOR confirma que no hay ninguna
+              // (una caché vacía y sin señal no cuenta)
+              if (!state.cloud.remoteFromCache && !state.cloud.seeded) {
                 state.cloud.seeded = true;
-                flushCloudOtSync();
+                queueFullOt(state.activeOtDocId);
                 syncMetaToCloud();
               }
+              flushCloudOtSync();
               return;
             }
 
-            let activeRemoteUpdate = null;
+            let activeRemote = null;
             snapshot.forEach(doc => {
               const data = doc.data();
-              if (!data || !Array.isArray(data.items)) return;
-              const entry = { ...data, docId: doc.id };
-              state.otHistory[doc.id] = entry;
-              if (doc.id === state.activeOtDocId) {
-                activeRemoteUpdate = entry;
+              if (!data || !Array.isArray(data.items)) {
+                // Pasa si la OT se borró en otro equipo mientras aquí se contaba sin señal:
+                // este equipo la vuelve a subir completa
+                if (doc.id === state.activeOtDocId && !state.cloud.remoteFromCache && !state.cloud.repaired[doc.id]) {
+                  state.cloud.repaired[doc.id] = true;
+                  queueFullOt(doc.id);
+                }
+                return;
               }
+              const queued = state.cloud.pending.ots[doc.id];
+              if (queued && queued.removed && !queued.full) return; // borrada aquí, falta confirmar
+              const entry = { ...data, docId: doc.id };
+              state.otHistory[doc.id] = overlayPending(doc.id, entry);
+              if (doc.id === state.activeOtDocId) activeRemote = entry;
             });
 
             saveLocalHistoryCache();
-
-            const isOwnRecentWrite = (Date.now() - state.cloud.lastLocalWriteTs) < 1500;
-            const isTyping = document.activeElement && (
-              document.activeElement.tagName === 'INPUT' ||
-              document.activeElement.tagName === 'TEXTAREA'
-            );
-
-            if (activeRemoteUpdate && activeRemoteUpdate.updatedBy !== state.cloud.clientId && !isOwnRecentWrite && !state.cloud.pendingSync) {
-              applyOtDocToActiveState(activeRemoteUpdate, state.activeOtDocId, { skipRender: Boolean(isTyping) });
-            }
+            state.cloud.lastRemoteActive = activeRemote;
+            applyRemoteActive(activeRemote);
 
             if (!document.getElementById('historyModal').classList.contains('hidden')) {
               renderHistoryModal();
             }
+            flushCloudOtSync();
           }, err => {
             console.warn('[Firestore OTs listener]', err);
             setCloudStatus(navigator.onLine ? 'error' : 'offline');
+            state.cloud.remoteIds = state.cloud.remoteIds || new Set(); // aun así se intenta guardar
           });
         };
 
         if (firebase.auth) {
-          firebase.auth().signInAnonymously()
-            .then(startListeners)
-            .catch(() => startListeners());
+          let attempts = 0;
+          let retryTimer = null;
+          let busy = false;
+          const signIn = () => {
+            if (state.cloud.ready || busy) return;
+            busy = true;
+            clearTimeout(retryTimer);
+            firebase.auth().signInAnonymously().then(
+              () => { busy = false; startListeners(); },
+              err => {
+                busy = false;
+                const code = (err && err.code) || '';
+                if (code === 'auth/network-request-failed' || code === 'auth/timeout') {
+                  // Sin señal: no conectar sin sesión; se reintenta. Los cambios quedan guardados.
+                  setCloudStatus('offline');
+                  retryTimer = setTimeout(signIn, [3000, 10000, 30000, 60000][Math.min(attempts++, 3)]);
+                } else {
+                  startListeners();
+                }
+              }
+            );
+          };
+          state.cloud.retryAuth = signIn;
+          signIn();
         } else {
           startListeners();
         }
@@ -4007,11 +4533,8 @@ Reglas obligatorias:
       const removedOt = state.otHistory[docId]?.ot || docId;
       delete state.otHistory[docId];
 
-      if (state.cloud.db && state.cloud.ready) {
-        state.cloud.db.collection('almacen_ots').doc(docId).delete().catch(err => {
-          console.error('[Firestore delete OT]', err);
-        });
-      }
+      queueOtRemoval(docId); // se borra en la nube aunque ahora no haya señal
+      flushCloudOtSync();
 
       if (state.activeOtDocId === docId) {
         const remaining = Object.entries(state.otHistory)
@@ -4518,11 +5041,12 @@ Reglas obligatorias:
       const nota = document.getElementById('extraCatalogNote').value.trim();
 
       const existing = state.extraSobrantes.find(ex => ex.codigo === sel.codigo && ex.posicion === sel.posicion);
+      let target = existing;
       if (existing) {
         existing.cantidad = (parseInt(existing.cantidad, 10) || 0) + qty;
         if (nota) existing.nota = nota;
       } else {
-        state.extraSobrantes.push({
+        target = {
           id: 'ext_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
           codigo: sel.codigo,
           nombre: sel.articulo,
@@ -4532,8 +5056,10 @@ Reglas obligatorias:
           zone: sel.zone,
           cantidad: qty,
           nota
-        });
+        };
+        state.extraSobrantes.push(target);
       }
+      queueExtraChange(state.activeOtDocId, target.id, target);
 
       playFeedback('sobrante');
       persistActiveOtLocally();
@@ -4567,7 +5093,7 @@ Reglas obligatorias:
       const fullArticulo = nombre.includes(pres) ? nombre : `${nombre} ${pres}`;
 
       // 1) Registrar como sobrante fuera de OT
-      state.extraSobrantes.push({
+      const extra = {
         id: 'ext_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
         codigo,
         nombre,
@@ -4577,7 +5103,9 @@ Reglas obligatorias:
         zone,
         cantidad,
         nota
-      });
+      };
+      state.extraSobrantes.push(extra);
+      queueExtraChange(state.activeOtDocId, extra.id, extra);
 
       // 2) Guardar permanentemente en Buscador (A–Z) + Nube si está marcado
       if (saveToCatalog) {
@@ -4608,8 +5136,10 @@ Reglas obligatorias:
     function updateExtraSobrante(id, mutatorFn, options = {}) {
       const target = state.extraSobrantes.find(e => e.id === id);
       if (!target) return;
+      const before = JSON.stringify(target);
       mutatorFn(target);
       target.cantidad = Math.max(1, parseInt(target.cantidad, 10) || 1);
+      if (JSON.stringify(target) !== before) queueExtraChange(state.activeOtDocId, id, target);
       if (!options.silent) playFeedback('tick');
       persistActiveOtLocally();
       scheduleCloudSyncOt(Boolean(options.immediateCloud));
@@ -4619,6 +5149,7 @@ Reglas obligatorias:
 
     function deleteExtraSobrante(id) {
       state.extraSobrantes = state.extraSobrantes.filter(e => e.id !== id);
+      queueExtraChange(state.activeOtDocId, id, null);
       persistActiveOtLocally();
       scheduleCloudSyncOt(true);
       updateIncidentMetrics();
@@ -4999,6 +5530,7 @@ Reglas obligatorias:
         clearAllGraceTimers();
         state.revCompletedOpen = false;
         state.revCompletedManualOverride = null;
+        queueProgressReset(state.activeOtDocId);
         persistActiveOtLocally();
         scheduleCloudSyncOt(true);
         updateIncidentMetrics();
@@ -5016,6 +5548,19 @@ Reglas obligatorias:
         renderReversoView();
       });
 
+      // Guarda lo escrito en un campo de cantidad. Si no se escribió nada, no se toca:
+      // el valor mostrado puede ser anterior a un cambio que llegó de la nube
+      const commitCardInput = inp => {
+        if (inp.value === inp.defaultValue) return;
+        inp.defaultValue = inp.value;
+        const field = inp.dataset.revInput;
+        const key = inp.dataset.key;
+        const val = Math.max(0, parseInt(inp.value, 10) || 0);
+        if (getProgressForKey(key)[field] !== val) {
+          updateItemProgress(key, p => { p[field] = val; }, { skipRender: true });
+        }
+      };
+
       // Delegación compartida para tarjetas de pendientes (arriba) y completados (abajo)
       const handleReversoCardClick = e => {
         const copyBtn = e.target.closest('[data-rev-copy]');
@@ -5028,6 +5573,13 @@ Reglas obligatorias:
         if (!btn) return;
         const action = btn.dataset.revAction;
         const key = btn.dataset.key;
+
+        // Si quedó una cantidad escrita sin confirmar (p. ej. en iPhone), se guarda antes de la acción
+        const editing = document.activeElement;
+        if (editing && editing.dataset && editing.dataset.revInput) {
+          commitCardInput(editing);
+          editing.blur();
+        }
 
         if (action === 'inc') {
           updateItemProgress(key, p => { p.buenos += 1; });
@@ -5086,10 +5638,12 @@ Reglas obligatorias:
       const handleReversoCardChange = e => {
         const inp = e.target.closest('[data-rev-input]');
         if (!inp) return;
-        const field = inp.dataset.revInput;
-        const key = inp.dataset.key;
-        const val = Math.max(0, parseInt(inp.value, 10) || 0);
-        updateItemProgress(key, p => { p[field] = val; });
+        commitCardInput(inp);
+        requestOtViewRender(); // se repinta al terminar el toque, sin destruir el botón que se pulsa
+      };
+      // Enter / "Listo" del teclado confirma la cantidad o la nota
+      const blurOnEnter = e => {
+        if (e.key === 'Enter' && e.target.tagName === 'INPUT') e.target.blur();
       };
 
       // Nota corta de daño: guarda en vivo sin re-renderizar para mantener el teclado fluido
@@ -5105,7 +5659,24 @@ Reglas obligatorias:
         containerEl.addEventListener('click', handleReversoCardClick);
         containerEl.addEventListener('change', handleReversoCardChange);
         containerEl.addEventListener('input', handleReversoCardInput);
+        containerEl.addEventListener('keydown', blurOnEnter);
       });
+
+      // Repintado diferido (ver requestOtViewRender)
+      // En el celular el dedo ya está apoyado antes de que lleguen los eventos de ratón
+      document.addEventListener('touchstart', () => {
+        clearTimeout(deferredRender.touchTimer);
+        setPointerPressing(true);
+      }, { capture: true, passive: true });
+      document.addEventListener('touchend', () => {
+        deferredRender.touchTimer = setTimeout(() => setPointerPressing(false), 400);
+      }, { capture: true, passive: true });
+      document.addEventListener('mousedown', () => setPointerPressing(true), true);
+      document.addEventListener('mouseup', () => setTimeout(() => setPointerPressing(false), 0), true);
+      ['dragend', 'pointercancel', 'touchcancel'].forEach(type => {
+        document.addEventListener(type, () => setPointerPressing(false), true);
+      });
+      document.addEventListener('focusout', () => setTimeout(flushOtViewRender, 0));
       document.getElementById('btnClearSearch').addEventListener('click', () => {
         state.search = '';
         document.getElementById('searchInput').value = '';
@@ -5207,6 +5778,10 @@ Reglas obligatorias:
         copyTextToClipboard(MASTER_PROMPT, 'Prompt Maestro copiado al portapapeles');
       });
       document.getElementById('btnSubmitJsonOt').addEventListener('click', handleImportOtJson);
+      document.getElementById('jsonInputArea').addEventListener('input', () => {
+        setImportArmed(false);
+        document.getElementById('jsonImportError').classList.add('hidden');
+      });
 
       // Modal Historial de OTs
       document.getElementById('btnHeaderOtHistory').addEventListener('click', openHistoryModal);
@@ -5253,6 +5828,25 @@ Reglas obligatorias:
         copyTextToClipboard(buildEmailReport(), 'Reporte Correo copiado al portapapeles');
       });
       document.getElementById('btnExportCsv').addEventListener('click', exportIncidentsCsv);
+
+      // Fase 5 (1C): botones del banner de cierre de OT
+      const revCompleteBannerEl = document.getElementById('revCompleteBanner');
+      if (revCompleteBannerEl) {
+        revCompleteBannerEl.addEventListener('click', e => {
+          const btn = e.target.closest('[data-complete-action]');
+          if (!btn) return;
+          const action = btn.dataset.completeAction;
+          if (action === 'whatsapp') {
+            copyTextToClipboard(buildWhatsAppReport(), 'Reporte WhatsApp copiado al portapapeles');
+          } else if (action === 'email') {
+            copyTextToClipboard(buildEmailReport(), 'Reporte Correo copiado al portapapeles');
+          } else if (action === 'csv') {
+            exportIncidentsCsv();
+          } else if (action === 'incidencias') {
+            switchTab('incidencias');
+          }
+        });
+      }
 
       document.getElementById('incFilterGrid').addEventListener('click', e => {
         const btn = e.target.closest('[data-inc-filter]');
@@ -5317,6 +5911,8 @@ Reglas obligatorias:
           }
         }
       });
+
+      incContentEl.addEventListener('keydown', blurOnEnter);
 
       incContentEl.addEventListener('input', e => {
         const incNote = e.target.closest('[data-inc-note]');
@@ -5403,9 +5999,11 @@ Reglas obligatorias:
       // Red y atajos
       window.addEventListener('online', () => {
         if (state.cloud.ready) {
-          setCloudStatus('online');
+          setCloudStatus(state.cloud.inFlight ? 'syncing' : 'online');
           if (state.cloud.pendingSync) flushCloudOtSync();
           showToast('Conexión restaurada · Nube sincronizada');
+        } else if (state.cloud.retryAuth) {
+          state.cloud.retryAuth();
         }
       });
       window.addEventListener('offline', () => {
@@ -5415,10 +6013,14 @@ Reglas obligatorias:
         }
       });
       document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'hidden' && state.cloud.pendingSync) {
-          flushCloudOtSync();
-        } else if (document.visibilityState === 'visible' && state.wakeLockDesired && !state.wakeLockSentinel) {
-          requestScreenWakeLock(true);
+        if (document.visibilityState === 'hidden') {
+          // Al salir de la app con una cantidad escrita, se guarda antes de que el sistema la cierre
+          const editing = document.activeElement;
+          if (editing && editing.dataset && editing.dataset.revInput) commitCardInput(editing);
+          if (state.cloud.pendingSync) flushCloudOtSync();
+        } else if (document.visibilityState === 'visible') {
+          if (state.wakeLockDesired && !state.wakeLockSentinel) requestScreenWakeLock(true);
+          if (!state.cloud.ready && state.cloud.retryAuth) state.cloud.retryAuth();
         }
       });
       document.addEventListener('keydown', e => {
