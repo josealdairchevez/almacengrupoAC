@@ -1069,6 +1069,60 @@
     </div>
   </div>
 
+  <!-- ==================== MODAL CORREGIR POSICIÓN DE RACK (FASE 5 · PASO 2) ==================== -->
+  <div id="editPosModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/75 backdrop-blur-sm modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="editPosModalTitle">
+    <div class="modal-card w-full max-w-md max-h-[92vh] overflow-y-auto bg-panel border border-cyan-500/50 rounded-2xl shadow-2xl shadow-cyan-500/15">
+      <div class="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-800 bg-gradient-to-r from-cyan-500/20 via-transparent to-transparent">
+        <h2 id="editPosModalTitle" class="text-sm sm:text-base font-extrabold uppercase tracking-wide text-cyan-200">✎ Corregir posición</h2>
+        <button
+          type="button"
+          id="btnCloseEditPos"
+          class="w-9 h-9 rounded-xl bg-slate-800/90 hover:bg-slate-700 text-slate-300 hover:text-white flex items-center justify-center cursor-pointer transition"
+          aria-label="Cerrar modal de posición"
+        >✕</button>
+      </div>
+      <div class="p-4 sm:p-5 space-y-3">
+        <div class="rounded-xl border border-slate-800 bg-abyss/80 p-3 space-y-1">
+          <p id="editPosName" class="text-sm font-bold text-white leading-snug"></p>
+          <p id="editPosMeta" class="font-mono text-[11px] text-slate-400"></p>
+          <p class="text-xs text-slate-300">Posición actual: <strong id="editPosCurrent" class="font-mono text-cyan-300"></strong></p>
+        </div>
+        <div class="space-y-1.5">
+          <label for="editPosInput" class="block text-[11px] font-extrabold uppercase tracking-wide text-slate-300">Nueva posición</label>
+          <input
+            id="editPosInput"
+            type="text"
+            autocomplete="off"
+            autocapitalize="characters"
+            spellcheck="false"
+            maxlength="10"
+            placeholder="Ej. O0322"
+            class="w-full font-mono text-lg font-extrabold uppercase tracking-wider px-3 py-2.5 rounded-xl bg-abyss border border-slate-700 text-white placeholder:text-slate-600 focus:outline-none focus:border-cyan-400"
+          >
+          <p id="editPosPreview" class="text-xs font-semibold text-cyan-200 min-h-[1.25rem]"></p>
+        </div>
+        <label class="flex items-start gap-2 text-xs text-slate-300 cursor-pointer">
+          <input type="checkbox" id="editPosSyncCatalog" checked class="mt-0.5 w-4 h-4 accent-cyan-400">
+          <span>Actualizar también en el catálogo maestro (Buscador A–Z y nube)</span>
+        </label>
+        <p id="editPosError" class="hidden text-xs font-semibold rounded-lg border px-3 py-2"></p>
+        <div class="flex justify-end gap-2 pt-1">
+          <button
+            type="button"
+            id="btnCancelEditPos"
+            class="px-4 py-2.5 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer transition"
+          >Cancelar</button>
+          <button
+            type="button"
+            id="btnSaveEditPos"
+            data-armed="false"
+            class="px-5 py-2.5 rounded-xl text-xs font-extrabold bg-cyan-400 hover:bg-cyan-300 text-slate-950 shadow-lg shadow-cyan-500/25 cursor-pointer transition active:scale-95"
+          >Guardar posición</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- ==================== BOTÓN FLOTANTE VOLVER ARRIBA (FASE 4) ==================== -->
   <button
     type="button"
@@ -1149,7 +1203,8 @@
       extraSobrantes: 'alm_extra_sobrantes_v1',
       feedbackEnabled: 'alm_feedback_enabled_v1',
       revCompact: 'alm_rev_compact_v1',
-      pendingSync: 'alm_pending_sync_v1'   // Cambios de este equipo que la nube aún no confirma
+      pendingSync: 'alm_pending_sync_v1',  // Cambios de este equipo que la nube aún no confirma
+      posOverrides: 'alm_pos_overrides_v1' // Correcciones de posición del catálogo maestro (✎ Pos.)
     };
 
     const DAMAGE_REASONS = [
@@ -1810,27 +1865,52 @@ Reglas obligatorias:
     }
 
     function highlightMatches(text, query) {
-      const safe = escapeHtml(text);
-      const tokens = normalizeText(query).split(' ').filter(t => t.length >= 2);
-      if (!tokens.length) return safe;
-      let result = safe;
-      tokens.forEach(tok => {
-        const escaped = tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        result = result.replace(new RegExp(`(${escaped})`, 'gi'), '<mark class="hl">$1</mark>');
+      const raw = String(text || '');
+      const accents = { a: '[aáàäâ]', e: '[eéèëê]', i: '[iíìïî]', o: '[oóòöô]', u: '[uúùüû]', n: '[nñ]' };
+      const tokens = normalizeText(query).split(' ')
+        .filter(t => t.length >= 2)
+        .sort((a, b) => b.length - a.length)
+        .map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[aeioun]/g, c => accents[c]));
+      if (!tokens.length) return escapeHtml(raw);
+      // Una sola pasada sobre el texto original: una palabra buscada nunca cae dentro de las etiquetas
+      return raw.split(new RegExp(`(${tokens.join('|')})`, 'gi'))
+        .map((part, i) => (i % 2 ? `<mark class="hl">${escapeHtml(part)}</mark>` : escapeHtml(part)))
+        .join('');
+    }
+
+    // Medidas escritas en un texto: "01 kg", "1 kg" y "1000 gr" son la misma; muchos nombres llegan cortados en "k"
+    const SIZE_UNITS = { kg: ['g', 1000], k: ['g', 1000], gr: ['g', 1], g: ['g', 1], lt: ['ml', 1000], l: ['ml', 1000], ml: ['ml', 1] };
+    function findMeasures(text) {
+      return Array.from(text.matchAll(/(\d+(?:\.\d+)?(?:\+\d+)?)\s*(kg|k|gr|g|lt|l|ml)(?![a-z])/g), m => {
+        const [dim, mult] = SIZE_UNITS[m[2]];
+        const n = m[1].includes('+') ? m[1].replace(/^0+(?=\d)/, '') : Math.round(parseFloat(m[1]) * mult * 10) / 10;
+        return { id: `${n}${dim}`, raw: m[0] };
       });
-      return result;
     }
 
     function matchesQtyFilter(item, qtyQuery) {
-      const q = normalizeText(qtyQuery);
+      const q = normalizeText(qtyQuery).replace(/(\d),(?=\d)/g, '$1.');
       if (!q) return true;
       const haystack = `${item.normPres} ${item.normArt}`;
+      const sizes = new Set(findMeasures(haystack).map(x => x.id));
       // Permite múltiples opciones separadas por "|" (chips rápidos)
       const orGroups = q.split('|').map(s => s.trim()).filter(Boolean);
       return orGroups.some(group => {
-        const words = group.split(' ').filter(Boolean);
-        return words.every(w => haystack.includes(w));
+        const wanted = findMeasures(group);
+        const words = wanted.reduce((rest, w) => rest.replace(w.raw, ' '), group).split(' ').filter(Boolean);
+        // Las palabras cuentan desde su inicio ("lat" no es "plátano" y "lt" no es "adulto")
+        return wanted.every(w => sizes.has(w.id)) && words.every(w =>
+          /^[a-z]+$/.test(w) ? new RegExp(`(^|[^a-z])${w}`).test(haystack) : haystack.includes(w));
       });
+    }
+
+    // Búsqueda por palabras en cualquier orden, código con o sin coma (Buscador y Sobrante fuera de OT)
+    function matchesSearchText(item, query) {
+      const q = normalizeText(query);
+      if (!q) return true;
+      const combined = `${item.normArt} ${item.normPos} ${item.normCode} ${normalizeText(item.codigo)}`;
+      return q.split(' ').filter(Boolean).every(tok => combined.includes(tok) || combined.includes(tok.replace(/,/g, '')))
+        || item.normCode.includes(q.replace(/,/g, ''));
     }
 
     function copyTextToClipboard(text, message) {
@@ -1950,6 +2030,7 @@ Reglas obligatorias:
       revCompletedOpen: false, // Acordeón inferior de productos completados (plegado por defecto)
       revCompletedManualOverride: null, // Respeta clic manual Mostrar/Ocultar hasta nuevo filtro o búsqueda
       highlightedOtKey: '',    // Resaltado temporal al saltar desde Incidencias ("Ver en OT →")
+      editPosKey: '',          // Tarjeta cuya posición se está corrigiendo (✎ Pos.)
       highlightTimer: null,
       incFilters: [],       // Vacío = Todas; permite combinar Dañados, Faltantes y Sobrantes
       extraTab: 'catalog',
@@ -1969,7 +2050,7 @@ Reglas obligatorias:
         pendingSync: false,
         lastLocalWriteTs: 0,
         clientId: 'cli_' + Math.random().toString(36).slice(2, 10),
-        pending: { ots: {}, meta: null }, // Cola de cambios sin confirmar (se guarda en localStorage)
+        pending: { ots: {}, meta: null, positions: {} }, // Cola de cambios sin confirmar (se guarda en localStorage)
         inFlight: 0,
         remoteIds: null,          // OTs vistas en la nube (null = aún no llega la primera lectura)
         remoteFromCache: true,
@@ -2019,6 +2100,20 @@ Reglas obligatorias:
         });
       });
 
+      // Correcciones de posición (✎ Pos.): el producto pasa a su rack nuevo sin quedar repetido
+      const overrides = loadPosOverrides();
+      Array.from(mergedMap.keys()).forEach(key => {
+        const entry = mergedMap.get(key);
+        const posicion = resolveMovedPos(overrides, entry.codigo, entry.posicion);
+        if (posicion === entry.posicion) return;
+        mergedMap.delete(key);
+        const newKey = `${entry.codigo}__${posicion}`;
+        if (!mergedMap.has(newKey)) {
+          const linea = posicion.charAt(0);
+          mergedMap.set(newKey, { ...entry, posicion, linea, zone: getZoneForLine(linea), normPos: normalizeText(posicion) });
+        }
+      });
+
       state.catalog = Array.from(mergedMap.values());
 
       const totalEl = document.getElementById('totalCount');
@@ -2037,21 +2132,12 @@ Reglas obligatorias:
     }
 
     function getFilteredCatalog() {
-      const q = normalizeText(state.search);
-      const qNoComma = q.replace(/,/g, '');
-      const tokens = q ? q.split(' ').filter(Boolean) : [];
-
       const filtered = state.catalog.filter(item => {
         if (state.zones.length && !state.zones.includes(item.zone)) return false;
         if (state.lines.length && !state.lines.includes(item.linea)) return false;
         if (state.qty && !matchesQtyFilter(item, state.qty)) return false;
         if (state.quickQtys.length && !state.quickQtys.some(qVal => matchesQtyFilter(item, qVal))) return false;
-        if (tokens.length) {
-          const combined = `${item.normArt} ${item.normPos} ${item.normCode} ${normalizeText(item.codigo)}`;
-          const matchAll = tokens.every(tok => combined.includes(tok) || combined.includes(tok.replace(/,/g, '')));
-          if (!matchAll && !item.normCode.includes(qNoComma)) return false;
-        }
-        return true;
+        return matchesSearchText(item, state.search);
       });
 
       filtered.sort((a, b) => {
@@ -2268,12 +2354,36 @@ Reglas obligatorias:
     }
 
     // ==================== 7. MOTOR DE OT Y CONTADOR INTERACTIVO DE REVERSO (FASE 2) ====================
+    // "1,200" o "1 200" son mil doscientas unidades, no 1
+    function parseQty(value) {
+      return parseInt(String(value ?? '').trim().replace(/[,\s](?=\d{3}(?!\d))/g, ''), 10);
+    }
+
+    // Un producto repetido en la misma posición es una sola línea: se suman sus cantidades
+    function mergeRepeatedItems(items) {
+      if (!Array.isArray(items)) return items;
+      const at = new Map();
+      const out = [];
+      items.forEach((it, idx) => {
+        const x = enrichOtItem(it, idx);
+        if (!x.codigo || !at.has(x.key)) {
+          if (x.codigo) at.set(x.key, out.length);
+          out.push(it);
+          return;
+        }
+        const first = enrichOtItem(out[at.get(x.key)], idx);
+        const { codigo, nombre, presentacion, posicion, linea, zone } = first;
+        out[at.get(x.key)] = { codigo, nombre, presentacion, meta: first.meta + x.meta, posicion, linea, zone };
+      });
+      return out;
+    }
+
     function enrichOtItem(raw, idx) {
       const isArr = Array.isArray(raw);
       const codigo = String(isArr ? raw[0] : (raw.codigo || '')).trim();
       const nombre = String(isArr ? raw[1] : (raw.nombre || raw.articulo || '')).trim();
       const presentacion = String(isArr ? raw[2] : (raw.presentacion || extractPresentation(nombre))).trim();
-      const meta = Math.max(1, parseInt(isArr ? raw[3] : (raw.meta ?? raw.cantidad ?? 1), 10) || 1);
+      const meta = Math.max(1, parseQty(isArr ? raw[3] : (raw.meta ?? raw.cantidad ?? 1)) || 1);
       const posicion = String(isArr ? raw[4] : (raw.posicion || 'SIN-POS')).trim().toUpperCase();
       const linea = String(isArr ? raw[5] : (raw.linea || posicion.charAt(0) || 'Z')).trim().toUpperCase();
       const zone = (isArr ? null : raw.zone) || getZoneForLine(linea);
@@ -2320,7 +2430,8 @@ Reglas obligatorias:
           loadedOt = {
             ot: String(parsed.ot || 'Personalizada'),
             fecha: String(parsed.fecha || ''),
-            items: parsed.items.map((it, idx) => enrichOtItem(it, idx))
+            items: mergeRepeatedItems(parsed.items).map((it, idx) => enrichOtItem(it, idx)),
+            posMoves: parsed.posMoves && typeof parsed.posMoves === 'object' ? parsed.posMoves : {}
           };
         }
       } catch (e) {}
@@ -2482,7 +2593,9 @@ Reglas obligatorias:
       const extraCount = Array.isArray(extraList) ? extraList.length : 0;
       stats.surplusTotalWithExtra = stats.surplusSkus + extraCount;
       stats.totalIncidentBadge = stats.incidentSkus + extraCount;
-      stats.pct = stats.totalSkus ? Math.round((stats.reviewedSkus / stats.totalSkus) * 100) : 0;
+      // 199 de 200 es 99 %: el 100 % significa que no queda nada por revisar
+      const rounded = stats.totalSkus ? Math.round((stats.reviewedSkus / stats.totalSkus) * 100) : 0;
+      stats.pct = stats.pendingSkus ? Math.min(99, rounded) : rounded;
       return stats;
     }
 
@@ -2669,6 +2782,7 @@ Reglas obligatorias:
     }
 
     function updateItemProgress(key, mutatorFn, options = {}) {
+      key = currentItemKey(key); // la posición pudo cambiar mientras la tarjeta seguía en pantalla
       const item = state.ot.items.find(it => it.key === key);
       if (!item) return;
 
@@ -3482,6 +3596,13 @@ Reglas obligatorias:
                   class="font-mono text-xs font-extrabold px-2.5 py-1 rounded-lg bg-cyan-500/15 text-cyan-300 border border-cyan-500/40 cursor-pointer active:scale-95 transition"
                   title="Copiar posición"
                 >${highlightMatches(it.posicion, state.revSearch)}</button>
+                <button
+                  type="button"
+                  data-rev-action="edit-pos"
+                  data-key="${safeKey}"
+                  class="text-[10px] font-bold px-2 py-1 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700 cursor-pointer active:scale-95 transition"
+                  title="Corregir ubicación física de rack"
+                >✎ Pos.</button>
                 <span class="px-2 py-0.5 rounded-md text-[10px] font-bold border ${z.badgeClass}">${z.short}</span>
                 <button
                   type="button"
@@ -3802,33 +3923,52 @@ Reglas obligatorias:
           .filter(x => x && (x.codigo || x.nombre))
           .map((x, i) => ({ ...x, id: x.id || `ext_imp_${Date.now()}_${i}` }));
 
+        // Las correcciones ✎ Pos. de esta OT se mantienen aunque la lista traiga la posición anterior
+        const knownMoves = (isSameAsActive ? state.ot.posMoves : cached.posMoves) || {};
+        // Un respaldo restaurado donde esta OT no tiene correcciones recupera las suyas
+        const posMoves = Object.keys(knownMoves).length ? knownMoves : { ...(backup.posMoves || {}) };
+        const uniqueItems = mergeRepeatedItems(enrichedItems);
+        const repeated = enrichedItems.length - uniqueItems.length;
+        const repeatedCodes = [...new Set(enrichedItems
+          .filter((it, i) => it.codigo && enrichedItems.findIndex(o => o.key === it.key) !== i)
+          .map(it => it.codigo))];
+        const corrected = applyPosMoves(uniqueItems, backupProgress, posMoves);
+        const otItems = corrected.items.map((it, idx) => enrichOtItem(it, idx));
         const countedKeys = Object.keys(priorProgress).filter(k => hasProgressData(normalizeProgressEntry(priorProgress[k])));
         const submitBtn = document.getElementById('btnSubmitJsonOt');
-        if ((countedKeys.length || priorExtras.length) && submitBtn.dataset.armed !== 'true') {
-          const what = [
-            countedKeys.length ? `${countedKeys.length} producto(s) contado(s)` : '',
-            priorExtras.length ? `${priorExtras.length} sobrante(s) fuera de OT` : ''
-          ].filter(Boolean).join(' y ');
-          const newKeys = new Set(enrichedItems.map(it => it.key));
-          const missing = countedKeys.filter(k => !newKeys.has(k)).length;
-          const backupCount = Object.keys(backupProgress).length;
-          let msg = `La OT ${otNumber} ya tiene ${what}. `;
-          msg += backupCount
-            ? `Este respaldo trae el conteo de ${backupCount} producto(s) y reemplazará el actual de esos productos; lo demás se conserva.`
-            : 'Al importar se actualiza la lista y se conserva ese conteo (para empezar de cero usa ↺ Reiniciar después).';
-          if (missing) msg += ` Ojo: ${missing} producto(s) contado(s) no están en la lista nueva.`;
-          showImportMessage(`${msg} Toca «Confirmar importación» para continuar.`, true);
+        const hasPrior = Boolean(countedKeys.length || priorExtras.length);
+        if ((hasPrior || repeated) && submitBtn.dataset.armed !== 'true') {
+          let msg = '';
+          if (repeated) {
+            const codes = repeatedCodes.slice(0, 5).join(' · ') + (repeatedCodes.length > 5 ? '…' : '');
+            msg += `La lista trae ${repeated} línea(s) repetida(s) en la misma posición (${codes}): se unirán sumando sus cantidades. `;
+          }
+          if (hasPrior) {
+            const what = [
+              countedKeys.length ? `${countedKeys.length} producto(s) contado(s)` : '',
+              priorExtras.length ? `${priorExtras.length} sobrante(s) fuera de OT` : ''
+            ].filter(Boolean).join(' y ');
+            const newKeys = new Set(otItems.map(it => it.key));
+            const missing = countedKeys.filter(k => !newKeys.has(k)).length;
+            const backupCount = Object.keys(backupProgress).length;
+            msg += `La OT ${otNumber} ya tiene ${what}. `;
+            msg += backupCount
+              ? `Este respaldo trae el conteo de ${backupCount} producto(s) y reemplazará el actual de esos productos; lo demás se conserva.`
+              : 'Al importar se actualiza la lista y se conserva ese conteo (para empezar de cero usa ↺ Reiniciar después).';
+            if (missing) msg += ` Ojo: ${missing} producto(s) contado(s) no están en la lista nueva.`;
+          }
+          showImportMessage(`${msg.trim()} Toca «Confirmar importación» para continuar.`, true);
           setImportArmed(true);
           return;
         }
         setImportArmed(false);
 
-        const progress = { ...cloneJson(priorProgress), ...backupProgress };
+        const progress = { ...cloneJson(priorProgress), ...corrected.progress };
         const extrasById = new Map(cloneJson(priorExtras).map(x => [x.id || x, x]));
         backupExtras.forEach(x => extrasById.set(x.id, x));
 
         state.activeOtDocId = newDocId;
-        state.ot = { ot: otNumber, fecha: otDate, items: enrichedItems };
+        state.ot = { ot: otNumber, fecha: otDate, items: otItems, posMoves };
         state.reversoProgress = progress;
         state.extraSobrantes = Array.from(extrasById.values());
         state.reversoDamageOpen = {};
@@ -3849,7 +3989,8 @@ Reglas obligatorias:
         if (revQtyEl) revQtyEl.value = '';
 
         queueFullOt(newDocId);
-        Object.entries(backupProgress).forEach(([k, v]) => queueProgressChange(newDocId, k, v));
+        if (posMoves !== knownMoves) Object.entries(posMoves).forEach(([k, v]) => queueMoveChange(newDocId, k, v));
+        Object.entries(corrected.progress).forEach(([k, v]) => queueProgressChange(newDocId, k, v));
         backupExtras.forEach(x => queueExtraChange(newDocId, x.id, x));
         persistActiveOtLocally();
         scheduleCloudSyncOt(true);
@@ -3858,8 +3999,8 @@ Reglas obligatorias:
         updateIncidentMetrics();
         closeJsonModal();
         switchTab('reverso');
-        const keptCount = enrichedItems.filter(it => hasProgressData(getProgressForKey(it.key))).length;
-        showToast(`OT ${otNumber} importada (${enrichedItems.length} SKUs${keptCount ? `, ${keptCount} con conteo` : ''})`);
+        const keptCount = otItems.filter(it => hasProgressData(getProgressForKey(it.key))).length;
+        showToast(`OT ${otNumber} importada (${otItems.length} SKUs${keptCount ? `, ${keptCount} con conteo` : ''})`);
       } catch (err) {
         setImportArmed(false);
         showImportMessage(`Error al leer JSON: ${err.message || 'Formato inválido'}`);
@@ -3885,6 +4026,7 @@ Reglas obligatorias:
         ot: state.ot.ot,
         fecha: state.ot.fecha,
         items: plainOtItems(),
+        posMoves: state.ot.posMoves || {},
         progress: state.reversoProgress,
         extraSobrantes: state.extraSobrantes,
         updatedAt: Date.now(),
@@ -3913,7 +4055,8 @@ Reglas obligatorias:
         localStorage.setItem(STORAGE_KEYS.activeOt, JSON.stringify({
           ot: payload.ot,
           fecha: payload.fecha,
-          items: payload.items
+          items: payload.items,
+          posMoves: payload.posMoves
         }));
         localStorage.setItem(STORAGE_KEYS.activeOtId, state.activeOtDocId);
         localStorage.setItem(STORAGE_KEYS.reversoProgress, JSON.stringify(state.reversoProgress));
@@ -3935,10 +4078,10 @@ Reglas obligatorias:
     function hasUnsentPending() {
       const unsent = w => Boolean(w && !w.sent);
       const p = state.cloud.pending;
-      if (unsent(p.meta)) return true;
+      if (unsent(p.meta) || Object.values(p.positions).some(unsent)) return true;
       return Object.values(p.ots).some(e =>
         unsent(e.removed) || unsent(e.reset) || unsent(e.full) ||
-        Object.values(e.progress).some(unsent) || Object.values(e.extras).some(unsent)
+        Object.values(e.progress).some(unsent) || Object.values(e.extras).some(unsent) || Object.values(e.moves).some(unsent)
       );
     }
 
@@ -3946,13 +4089,13 @@ Reglas obligatorias:
       const p = state.cloud.pending;
       Object.keys(p.ots).forEach(docId => {
         const e = p.ots[docId];
-        if (!e.removed && !e.reset && !e.full && !Object.keys(e.progress).length && !Object.keys(e.extras).length) {
+        if (!e.removed && !e.reset && !e.full && !Object.keys(e.progress).length && !Object.keys(e.extras).length && !Object.keys(e.moves).length) {
           delete p.ots[docId];
         }
       });
       state.cloud.pendingSync = hasUnsentPending();
       try {
-        if (p.meta || Object.keys(p.ots).length) localStorage.setItem(STORAGE_KEYS.pendingSync, JSON.stringify(p));
+        if (p.meta || Object.keys(p.ots).length || Object.keys(p.positions).length) localStorage.setItem(STORAGE_KEYS.pendingSync, JSON.stringify(p));
         else localStorage.removeItem(STORAGE_KEYS.pendingSync);
       } catch (err) {}
     }
@@ -3971,12 +4114,15 @@ Reglas obligatorias:
           const ots = {};
           Object.entries(saved.ots || {}).forEach(([docId, e]) => {
             if (!e || typeof e !== 'object') return;
-            const entry = { removed: asUnsent(e.removed), reset: asUnsent(e.reset), full: asUnsent(e.full), progress: {}, extras: {} };
+            const entry = { removed: asUnsent(e.removed), reset: asUnsent(e.reset), full: asUnsent(e.full), progress: {}, extras: {}, moves: {} };
             Object.entries(e.progress || {}).forEach(([k, w]) => { if (asUnsent(w)) entry.progress[k] = w; });
             Object.entries(e.extras || {}).forEach(([k, w]) => { if (asUnsent(w)) entry.extras[k] = w; });
+            Object.entries(e.moves || {}).forEach(([k, w]) => { if (asUnsent(w)) entry.moves[k] = w; });
             ots[docId] = entry;
           });
-          state.cloud.pending = { ots, meta: asUnsent(saved.meta) };
+          const positions = {};
+          Object.entries(saved.positions || {}).forEach(([k, w]) => { if (asUnsent(w)) positions[k] = w; });
+          state.cloud.pending = { ots, meta: asUnsent(saved.meta), positions };
         }
       } catch (err) {}
       state.cloud.pendingSync = hasUnsentPending();
@@ -3984,7 +4130,7 @@ Reglas obligatorias:
 
     function pendingForOt(docId) {
       const ots = state.cloud.pending.ots;
-      if (!ots[docId]) ots[docId] = { removed: null, reset: null, full: null, progress: {}, extras: {} };
+      if (!ots[docId]) ots[docId] = { removed: null, reset: null, full: null, progress: {}, extras: {}, moves: {} };
       return ots[docId];
     }
 
@@ -3996,6 +4142,16 @@ Reglas obligatorias:
 
     function queueExtraChange(docId, id, value) {
       pendingForOt(docId).extras[id] = { v: value ? cloneJson(value) : null };
+      savePendingSync();
+    }
+
+    function queueMoveChange(docId, fromKey, posicion) {
+      pendingForOt(docId).moves[fromKey] = { v: posicion || null };
+      savePendingSync();
+    }
+
+    function queuePosOverride(fromKey, posicion) {
+      state.cloud.pending.positions[fromKey] = { v: posicion || null };
       savePendingSync();
     }
 
@@ -4013,7 +4169,7 @@ Reglas obligatorias:
     }
 
     function queueOtRemoval(docId) {
-      state.cloud.pending.ots[docId] = { removed: {}, reset: null, full: null, progress: {}, extras: {} };
+      state.cloud.pending.ots[docId] = { removed: {}, reset: null, full: null, progress: {}, extras: {}, moves: {} };
       savePendingSync();
     }
 
@@ -4051,6 +4207,13 @@ Reglas obligatorias:
           else extras.delete(id);
         });
       }
+      // Las correcciones de posición se aplican al final, sobre la lista y el conteo resultantes
+      doc.posMoves = mergePosMoves(doc.posMoves, entry && entry.moves);
+      if (Array.isArray(doc.items)) {
+        const moved = applyPosMoves(mergeRepeatedItems(doc.items), progress, doc.posMoves);
+        doc.items = moved.items;
+        progress = moved.progress;
+      }
       doc.progress = progress;
       doc.extraSobrantes = Array.from(extras.values());
       return doc;
@@ -4068,7 +4231,9 @@ Reglas obligatorias:
       const extras = (docData.extraSobrantes || [])
         .map(x => [String(x.id), x.codigo, x.nombre, x.presentacion, x.posicion, x.linea, x.zone, Number(x.cantidad) || 0, x.nota || ''])
         .sort((a, b) => a[0].localeCompare(b[0]));
-      return JSON.stringify([String(docData.ot || ''), String(docData.fecha || ''), items, progress, extras]);
+      const moves = Object.entries(docData.posMoves || {}).sort(([a], [b]) => a.localeCompare(b));
+
+      return JSON.stringify([String(docData.ot || ''), String(docData.fecha || ''), items, progress, extras, moves]);
     }
 
     // Aplica a la OT activa lo que llegó de la nube, respetando lo pendiente de este equipo
@@ -4089,7 +4254,8 @@ Reglas obligatorias:
       state.ot = {
         ot: String(data.ot || 'Personalizada'),
         fecha: String(data.fecha || ''),
-        items: data.items.map((it, idx) => enrichOtItem(it, idx))
+        items: data.items.map((it, idx) => enrichOtItem(it, idx)),
+        posMoves: data.posMoves || {}
       };
       state.reversoProgress = { ...data.progress };
       state.extraSobrantes = data.extraSobrantes.map(e => ({ ...e }));
@@ -4098,7 +4264,8 @@ Reglas obligatorias:
         localStorage.setItem(STORAGE_KEYS.activeOt, JSON.stringify({
           ot: state.ot.ot,
           fecha: state.ot.fecha,
-          items: data.items
+          items: data.items,
+          posMoves: state.ot.posMoves
         }));
         localStorage.setItem(STORAGE_KEYS.activeOtId, state.activeOtDocId);
         localStorage.setItem(STORAGE_KEYS.reversoProgress, JSON.stringify(state.reversoProgress));
@@ -4199,14 +4366,27 @@ Reglas obligatorias:
 
     function flushMetaToCloud() {
       const p = state.cloud.pending;
-      if (!p.meta || p.meta.sent || !state.cloud.db || !state.cloud.ready) return;
+      if (!state.cloud.db || !state.cloud.ready) return;
+      const metaUnsent = Boolean(p.meta && !p.meta.sent);
+      const posKeys = Object.keys(p.positions).filter(k => !p.positions[k].sent);
+      if (!metaUnsent && !posKeys.length) return;
+      const slots = posKeys.map(k => [p.positions, k]);
+      if (metaUnsent) slots.push([p, 'meta']);
       sendPending(() => {
-        const data = { activeOtDocId: state.activeOtDocId, updatedAt: Date.now(), updatedBy: state.cloud.clientId };
-        const rows = loadCustomProducts().map(customRowToDoc).filter(Boolean);
-        // arrayUnion suma sin borrar los productos que agregaron otros equipos
-        if (rows.length) data.customProducts = firebase.firestore.FieldValue.arrayUnion(...rows);
+        const FieldValue = firebase.firestore.FieldValue;
+        const data = { updatedAt: Date.now(), updatedBy: state.cloud.clientId };
+        if (metaUnsent) {
+          data.activeOtDocId = state.activeOtDocId;
+          const rows = loadCustomProducts().map(customRowToDoc).filter(Boolean);
+          // arrayUnion suma sin borrar los productos que agregaron otros equipos
+          if (rows.length) data.customProducts = FieldValue.arrayUnion(...rows);
+        }
+        if (posKeys.length) {
+          data.posOverrides = {};
+          posKeys.forEach(k => { data.posOverrides[k] = p.positions[k].v || FieldValue.delete(); });
+        }
         return state.cloud.db.collection('almacen_meta').doc('config').set(data, { merge: true });
-      }, [[p, 'meta']]);
+      }, slots);
     }
 
     // Sube a una OT solo lo anotado como pendiente
@@ -4222,7 +4402,8 @@ Reglas obligatorias:
       const reset = Boolean(entry.reset && !entry.reset.sent);
       const keys = Object.keys(entry.progress).filter(k => !entry.progress[k].sent);
       const ids = Object.keys(entry.extras).filter(id => !entry.extras[id].sent);
-      if (!full && !reset && !keys.length && !ids.length) return;
+      const moveKeys = Object.keys(entry.moves).filter(k => !entry.moves[k].sent);
+      if (!full && !reset && !keys.length && !ids.length && !moveKeys.length) return;
 
       const local = docId === state.activeOtDocId ? buildOtDocPayload() : state.otHistory[docId];
       const header = entry.full ? entry.full.v : local;
@@ -4263,9 +4444,30 @@ Reglas obligatorias:
         if (local) data.extraSobrantes = cloneJson(local.extraSobrantes || []); // equipos sin actualizar
       }
 
-      const slots = keys.map(k => [entry.progress, k]).concat(ids.map(id => [entry.extras, id]));
+      const posMoves = recreate ? { ...(local.posMoves || {}) } : {};
+      moveKeys.forEach(k => { posMoves[k] = entry.moves[k].v || FieldValue.delete(); });
+      if (Object.keys(posMoves).length) data.posMoves = posMoves;
+      const slots = keys.map(k => [entry.progress, k])
+        .concat(ids.map(id => [entry.extras, id]), moveKeys.map(k => [entry.moves, k]));
       if (full) slots.push([entry, 'full']);
-      if (slots.length || data.items) sendPending(() => ref.set(data, { merge: true }), slots);
+      if (slots.length || data.items) sendPending(() => {
+        const write = ref.set(data, { merge: true });
+        if (moveKeys.length) write.then(() => rewriteCloudItems(ref)).catch(() => {});
+        return write;
+      }, slots);
+    }
+
+    // Un equipo que aún tenga la versión anterior no lee posMoves: tras un ✎ Pos. también se le
+    // actualiza la lista. La transacción solo funciona con señal y parte de la lista que está en
+    // la nube en ese momento, así que no pisa una OT reimportada desde otro equipo.
+    function rewriteCloudItems(ref) {
+      return state.cloud.db.runTransaction(async tx => {
+        const snap = await tx.get(ref);
+        const data = snap.exists ? snap.data() : null;
+        if (!data || !Array.isArray(data.items)) return;
+        const items = applyPosMoves(mergeRepeatedItems(data.items), {}, data.posMoves || {}).items;
+        if (JSON.stringify(items) !== JSON.stringify(data.items)) tx.set(ref, { items: cloneJson(items) }, { merge: true });
+      }).catch(err => console.warn('[Pos. lista]', err));
     }
 
     function flushCloudOtSync() {
@@ -4316,18 +4518,32 @@ Reglas obligatorias:
               const remoteKeys = new Set(remoteRows.map(r => `${r[0]}__${r[2]}`));
               if (loadCustomProducts().some(r => Array.isArray(r) && !remoteKeys.has(`${r[0]}__${r[2]}`))) syncMetaToCloud();
             }
-            if (!remoteRows.length) return;
             try {
-              const localCustom = loadCustomProducts();
-              // Si este equipo tiene un cambio sin subir, su versión manda
-              const ordered = state.cloud.pending.meta ? [...remoteRows, ...localCustom] : [...localCustom, ...remoteRows];
-              const merged = new Map();
-              ordered.forEach(r => {
-                if (Array.isArray(r) && r.length >= 3) merged.set(`${r[0]}__${r[2]}`, r);
-              });
-              const next = JSON.stringify(Array.from(merged.values()));
-              if (next === JSON.stringify(localCustom)) return;
-              localStorage.setItem(STORAGE_KEYS.customCatalog, next);
+              let changed = false;
+              // Correcciones de posición: manda la nube, salvo lo que este equipo aún no subió
+              if (data.posOverrides && typeof data.posOverrides === 'object') {
+                const overrides = mergePosMoves(data.posOverrides, state.cloud.pending.positions);
+                const asText = map => JSON.stringify(Object.entries(map).sort(([a], [b]) => a.localeCompare(b)));
+                if (asText(overrides) !== asText(loadPosOverrides())) {
+                  savePosOverrides(overrides);
+                  changed = true;
+                }
+              }
+              if (remoteRows.length) {
+                const localCustom = loadCustomProducts();
+                // Si este equipo tiene un cambio sin subir, su versión manda
+                const ordered = state.cloud.pending.meta ? [...remoteRows, ...localCustom] : [...localCustom, ...remoteRows];
+                const merged = new Map();
+                ordered.forEach(r => {
+                  if (Array.isArray(r) && r.length >= 3) merged.set(`${r[0]}__${r[2]}`, r);
+                });
+                const next = JSON.stringify(Array.from(merged.values()));
+                if (next !== JSON.stringify(localCustom)) {
+                  localStorage.setItem(STORAGE_KEYS.customCatalog, next);
+                  changed = true;
+                }
+              }
+              if (!changed) return;
               buildCatalog();
               renderZoneButtons();
               renderLineButtons();
@@ -4369,6 +4585,7 @@ Reglas obligatorias:
               const queued = state.cloud.pending.ots[doc.id];
               if (queued && queued.removed && !queued.full) return; // borrada aquí, falta confirmar
               const entry = { ...data, docId: doc.id };
+              healMovedProgress(doc.id, entry);
               state.otHistory[doc.id] = overlayPending(doc.id, entry);
               if (doc.id === state.activeOtDocId) activeRemote = entry;
             });
@@ -4446,7 +4663,7 @@ Reglas obligatorias:
 
       listEl.innerHTML = entries.map(entry => {
         const isActive = entry.docId === state.activeOtDocId;
-        const enriched = entry.items.map((it, idx) => enrichOtItem(it, idx));
+        const enriched = mergeRepeatedItems(entry.items).map((it, idx) => enrichOtItem(it, idx));
         const entryStats = computeOtStats(enriched, entry.progress || {}, entry.extraSobrantes || []);
         const updatedText = entry.updatedAt
           ? new Date(entry.updatedAt).toLocaleString('es-PE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
@@ -4547,6 +4764,271 @@ Reglas obligatorias:
       saveLocalHistoryCache();
       renderHistoryModal();
       showToast(`OT ${removedOt} eliminada del historial`);
+    }
+
+    // ==================== 10C. CORRECCIÓN DE POSICIÓN DE RACK (✎ Pos.) ====================
+    // Un cambio se anota como { "codigo__posicionAnterior": "posicionNueva" }, tanto por OT
+    // (posMoves) como para el catálogo maestro (posOverrides). La lista importada no se reescribe:
+    // el cambio se aplica al leerla, así dos equipos pueden corregir productos distintos a la vez.
+    function resolveMovedPos(moves, codigo, posicion) {
+      let current = posicion;
+      const seen = new Set([current]);
+      while (moves && typeof moves[`${codigo}__${current}`] === 'string') {
+        const next = moves[`${codigo}__${current}`];
+        if (seen.has(next)) break;
+        seen.add(next);
+        current = next;
+      }
+      return current;
+    }
+
+    function resolveMovedKey(key, moves) {
+      const cut = String(key).lastIndexOf('__');
+      if (cut < 0) return key;
+      const codigo = key.slice(0, cut);
+      return `${codigo}__${resolveMovedPos(moves, codigo, key.slice(cut + 2))}`;
+    }
+
+    // Clave vigente de una tarjeta (por si su posición cambió mientras seguía en pantalla)
+    function currentItemKey(key) {
+      if (state.ot.items.some(it => it.key === key)) return key;
+      return resolveMovedKey(key, state.ot.posMoves);
+    }
+
+    function mergePosMoves(remoteMoves, pendingMoves) {
+      const moves = { ...(remoteMoves && typeof remoteMoves === 'object' ? remoteMoves : {}) };
+      Object.entries(pendingMoves || {}).forEach(([key, w]) => {
+        if (w.v) moves[key] = w.v;
+        else delete moves[key];
+      });
+      return moves;
+    }
+
+    // Devuelve la lista y el conteo con las posiciones corregidas
+    function applyPosMoves(items, progress, moves) {
+      if (!moves || !Object.keys(moves).length || !Array.isArray(items)) return { items, progress };
+      const keys = new Set(items.map((it, idx) => enrichOtItem(it, idx).key));
+      const movedItems = items.map((it, idx) => {
+        const x = enrichOtItem(it, idx);
+        const posicion = resolveMovedPos(moves, x.codigo, x.posicion);
+        const key = `${x.codigo}__${posicion}`;
+        // Si la lista ya trae ese producto en la posición nueva, no se mezclan
+        if (posicion === x.posicion || keys.has(key)) return it;
+        keys.delete(x.key);
+        keys.add(key);
+        const linea = posicion.charAt(0);
+        return { codigo: x.codigo, nombre: x.nombre, presentacion: x.presentacion, meta: x.meta, posicion, linea, zone: getZoneForLine(linea) };
+      });
+      const movedProgress = { ...progress };
+      Object.keys(moves).forEach(fromKey => {
+        const toKey = resolveMovedKey(fromKey, moves);
+        if (!movedProgress[fromKey] || toKey === fromKey || keys.has(fromKey) || !keys.has(toKey)) return;
+        movedProgress[toKey] = movedProgress[fromKey];
+        delete movedProgress[fromKey];
+      });
+      return { items: movedItems, progress: movedProgress };
+    }
+
+    // Si un equipo que aún no sabía del cambio anotó en la posición anterior, se pasa a la nueva
+    function healMovedProgress(docId, remote) {
+      const entry = state.cloud.pending.ots[docId];
+      const moves = mergePosMoves(remote.posMoves, entry && entry.moves);
+      if (!Object.keys(moves).length) return;
+      const items = (entry && entry.full && entry.full.v.items) || remote.items;
+      const keys = new Set(applyPosMoves(items, {}, moves).items.map((it, idx) => enrichOtItem(it, idx).key));
+      Object.keys(moves).forEach(fromKey => {
+        const waiting = entry && entry.progress[fromKey];
+        const stored = entry && entry.reset ? null : (remote.progress || {})[fromKey];
+        const value = waiting ? waiting.v : stored;
+        const toKey = resolveMovedKey(fromKey, moves);
+        if (!value || toKey === fromKey || keys.has(fromKey) || !keys.has(toKey)) return;
+        queueProgressChange(docId, toKey, value);
+        queueProgressChange(docId, fromKey, null);
+      });
+    }
+
+    function loadPosOverrides() {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(STORAGE_KEYS.posOverrides) || '{}');
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+      } catch (e) {
+        return {};
+      }
+    }
+
+    function savePosOverrides(map) {
+      try {
+        localStorage.setItem(STORAGE_KEYS.posOverrides, JSON.stringify(map));
+      } catch (e) {}
+    }
+
+    function setPosOverride(codigo, fromPos, toPos) {
+      const fromKey = `${codigo}__${fromPos}`;
+      const toKey = `${codigo}__${toPos}`;
+      const map = loadPosOverrides();
+      delete map[toKey]; // la posición de destino pasa a ser la vigente
+      map[fromKey] = toPos;
+      savePosOverrides(map);
+      queuePosOverride(toKey, null);
+      queuePosOverride(fromKey, toPos);
+    }
+
+    function clearPosOverride(codigo, posicion) {
+      const key = `${codigo}__${posicion}`;
+      const map = loadPosOverrides();
+      delete map[key];
+      savePosOverrides(map);
+      queuePosOverride(key, null);
+    }
+
+    // Cambia la posición de un producto de la OT activa conservando todo su conteo
+    function moveOtItemPosition(item, newPos) {
+      const docId = state.activeOtDocId;
+      const oldKey = item.key;
+      const newKey = `${item.codigo}__${newPos}`;
+      const linea = newPos.charAt(0);
+      Object.assign(item, { posicion: newPos, linea, zone: getZoneForLine(linea), key: newKey, normPos: normalizeText(newPos) });
+
+      const moves = { ...(state.ot.posMoves || {}) };
+      delete moves[newKey]; // la posición de destino pasa a ser la vigente
+      moves[oldKey] = newPos;
+      state.ot.posMoves = moves;
+      queueMoveChange(docId, newKey, null);
+      queueMoveChange(docId, oldKey, newPos);
+
+      if (state.reversoProgress[oldKey]) {
+        state.reversoProgress[newKey] = state.reversoProgress[oldKey];
+        delete state.reversoProgress[oldKey];
+        queueProgressChange(docId, newKey, state.reversoProgress[newKey]);
+        queueProgressChange(docId, oldKey, null);
+      }
+      if (state.reversoDamageOpen[oldKey]) {
+        state.reversoDamageOpen[newKey] = state.reversoDamageOpen[oldKey];
+        delete state.reversoDamageOpen[oldKey];
+      }
+      if (state.graceVisibleKeys[oldKey]) clearGraceVisibility(oldKey);
+      if (state.highlightedOtKey === oldKey) state.highlightedOtKey = newKey;
+      if (state.lastAnimatedKey === oldKey) state.lastAnimatedKey = newKey;
+
+      persistActiveOtLocally();
+      scheduleCloudSyncOt(true);
+    }
+
+    // Refleja la corrección en el Buscador A–Z sin dejar el producto repetido
+    function updateCatalogPosition(item, oldPos, newPos) {
+      const sameCode = state.catalog.filter(p => p.codigo === item.codigo);
+      const source = sameCode.find(p => p.posicion === oldPos) || (sameCode.length === 1 ? sameCode[0] : null);
+      if (source) {
+        if (source.posicion !== newPos) setPosOverride(item.codigo, source.posicion, newPos);
+      } else if (!sameCode.some(p => p.posicion === newPos)) {
+        if (sameCode.length) return false; // figura en varias posiciones: no se adivina cuál mover
+        const linea = newPos.charAt(0);
+        const articulo = item.nombre.includes(item.presentacion) ? item.nombre : `${item.nombre} ${item.presentacion}`;
+        const custom = loadCustomProducts();
+        custom.push([item.codigo, articulo, newPos, linea, getZoneForLine(linea)]);
+        try {
+          localStorage.setItem(STORAGE_KEYS.customCatalog, JSON.stringify(custom));
+        } catch (e) {}
+        clearPosOverride(item.codigo, newPos);
+      }
+      buildCatalog();
+      renderZoneButtons();
+      renderLineButtons();
+      renderCatalogResults();
+      syncMetaToCloud();
+      return true;
+    }
+
+    function normalizePosition(value) {
+      return String(value || '').toUpperCase().replace(/\s+/g, '');
+    }
+
+    function setEditPosArmed(armed) {
+      const btn = document.getElementById('btnSaveEditPos');
+      btn.dataset.armed = armed ? 'true' : 'false';
+      btn.textContent = armed ? 'Guardar de todos modos' : 'Guardar posición';
+    }
+
+    function showEditPosMessage(text, isWarning = false) {
+      const el = document.getElementById('editPosError');
+      el.textContent = text;
+      ['text-rose-400', 'bg-rose-500/10', 'border-rose-500/30'].forEach(c => el.classList.toggle(c, !isWarning));
+      ['text-amber-200', 'bg-amber-500/10', 'border-amber-400/50'].forEach(c => el.classList.toggle(c, isWarning));
+      el.classList.remove('hidden');
+    }
+
+    // Vista previa de la línea y el almacén según la primera letra
+    function updateEditPosPreview() {
+      const preview = document.getElementById('editPosPreview');
+      const linea = normalizePosition(document.getElementById('editPosInput').value).charAt(0);
+      setEditPosArmed(false);
+      document.getElementById('editPosError').classList.add('hidden');
+      const known = ALL_LINES_ORDER.includes(linea);
+      preview.classList.toggle('text-cyan-200', known);
+      preview.classList.toggle('text-rose-300', !known);
+      if (!linea) preview.textContent = '';
+      else preview.textContent = known ? `Línea ${linea} · ${ZONES[getZoneForLine(linea)].label}` : `«${linea}» no es una línea del almacén`;
+    }
+
+    function openEditPosModal(key) {
+      const item = state.ot.items.find(it => it.key === key);
+      if (!item) return;
+      state.editPosKey = item.key;
+      document.getElementById('editPosName').textContent = item.nombre;
+      document.getElementById('editPosMeta').textContent = `Código ${item.codigo} · ${item.presentacion}`;
+      document.getElementById('editPosCurrent').textContent = item.posicion;
+      const input = document.getElementById('editPosInput');
+      input.value = '';
+      document.getElementById('editPosSyncCatalog').checked = true;
+      updateEditPosPreview();
+      document.getElementById('editPosModal').classList.remove('hidden');
+      input.focus();
+    }
+
+    function closeEditPosModal() {
+      state.editPosKey = '';
+      document.getElementById('editPosModal').classList.add('hidden');
+      document.getElementById('editPosInput').blur();
+    }
+
+    function submitEditPos() {
+      if (!state.editPosKey) return;
+      const item = state.ot.items.find(it => it.key === state.editPosKey);
+      if (!item) {
+        closeEditPosModal();
+        showToast('Este producto cambió en otro equipo. Vuelve a abrirlo.');
+        return;
+      }
+      const oldPos = item.posicion;
+      const newPos = normalizePosition(document.getElementById('editPosInput').value);
+      if (!newPos) {
+        showEditPosMessage('Escribe la nueva posición.');
+        return;
+      }
+      if (newPos === oldPos) {
+        showEditPosMessage('Es la misma posición actual.');
+        return;
+      }
+      if (!ALL_LINES_ORDER.includes(newPos.charAt(0)) || !/^[A-Z0-9-]{2,10}$/.test(newPos) || !/\d/.test(newPos)) {
+        showEditPosMessage('La posición empieza con la letra de la línea (A–G, J–P o Z) y lleva números. Ejemplo: O0322.');
+        return;
+      }
+      if (state.ot.items.some(it => it !== item && it.key === `${item.codigo}__${newPos}`)) {
+        showEditPosMessage(`Esta OT ya tiene el código ${item.codigo} en ${newPos}. Cuenta en esa tarjeta o elige otra posición.`);
+        return;
+      }
+      if (!/^[A-Z]\d{4}$/.test(newPos) && document.getElementById('btnSaveEditPos').dataset.armed !== 'true') {
+        showEditPosMessage(`«${newPos}» no tiene el formato habitual (letra y 4 números). Revísalo y toca «Guardar de todos modos».`, true);
+        setEditPosArmed(true);
+        return;
+      }
+      const syncCatalog = document.getElementById('editPosSyncCatalog').checked;
+      moveOtItemPosition(item, newPos);
+      const catalogOk = syncCatalog ? updateCatalogPosition(item, oldPos, newPos) : true;
+      closeEditPosModal();
+      renderReversoView();
+      updateIncidentMetrics();
+      showToast(`Posición actualizada: ${oldPos} → ${newPos}${catalogOk ? '' : ' (el catálogo no se cambió)'}`);
     }
 
     // ==================== 10B. CENTRO DE INCIDENCIAS, SOBRANTES FUERA DE OT Y REPORTES (FASE 3) ====================
@@ -4959,15 +5441,9 @@ Reglas obligatorias:
     }
 
     function renderExtraCatalogResults() {
-      const q = normalizeText(document.getElementById('extraCatalogSearch').value);
-      const qNoComma = q.replace(/,/g, '');
+      const query = document.getElementById('extraCatalogSearch').value;
       const listEl = document.getElementById('extraCatalogResults');
-
-      const matches = state.catalog.filter(item => {
-        if (!q) return true;
-        const hay = `${item.normArt} ${item.normPos} ${item.normCode} ${normalizeText(item.codigo)}`;
-        return hay.includes(q) || hay.includes(qNoComma);
-      }).slice(0, 35);
+      const matches = state.catalog.filter(item => matchesSearchText(item, query)).slice(0, 35);
 
       if (!matches.length) {
         listEl.innerHTML = `
@@ -5117,6 +5593,7 @@ Reglas obligatorias:
         try {
           localStorage.setItem(STORAGE_KEYS.customCatalog, JSON.stringify(custom));
         } catch (e) {}
+        clearPosOverride(codigo, posicion);
         buildCatalog();
         renderZoneButtons();
         renderLineButtons();
@@ -5164,10 +5641,13 @@ Reglas obligatorias:
       lines.push(`*REPORTE DE REVERSO - OT ${state.ot.ot}*`);
       lines.push(`Fecha OT: ${state.ot.fecha || new Date().toLocaleDateString('es-PE')}`);
       lines.push(`Avance: *${stats.reviewedSkus}/${stats.totalSkus} SKUs (${stats.pct}%)* · Contados: ${stats.totalCountedUnits}/${stats.totalMetaUnits} und.`);
+      if (stats.pendingSkus) lines.push(`⏳ *REPORTE PARCIAL:* faltan revisar ${stats.pendingSkus} de ${stats.totalSkus} SKUs.`);
       lines.push('');
 
       if (!damaged.length && !missing.length && !surplusInOt.length && !surplusExtra.length) {
-        lines.push('✅ *SIN INCIDENCIAS:* Todo lo revisado cuadra conforme al ERP.');
+        lines.push(stats.pendingSkus
+          ? 'Sin incidencias anotadas hasta ahora; la OT todavía no está verificada por completo.'
+          : '✅ *SIN INCIDENCIAS:* Todo lo revisado cuadra conforme al ERP.');
         return lines.join('\n');
       }
 
@@ -5228,10 +5708,13 @@ Reglas obligatorias:
       lines.push(`- SKUs revisados: ${stats.reviewedSkus} de ${stats.totalSkus} (${stats.pct}%)`);
       lines.push(`- Unidades verificadas: ${stats.totalCountedUnits} de ${stats.totalMetaUnits} ERP`);
       lines.push(`- Dañados: ${damaged.length} SKUs | Faltantes: ${missing.length} SKUs | Sobrantes: ${surplusInOt.length + surplusExtra.length} SKUs`);
+      if (stats.pendingSkus) lines.push(`- REPORTE PARCIAL: faltan revisar ${stats.pendingSkus} de ${stats.totalSkus} SKUs`);
       lines.push('');
 
       if (!damaged.length && !missing.length && !surplusInOt.length && !surplusExtra.length) {
-        lines.push('Resultado: Sin incidencias registradas. Toda la mercadería revisada se encuentra conforme.');
+        lines.push(stats.pendingSkus
+          ? 'Resultado parcial: sin incidencias anotadas hasta el momento; la verificación no ha terminado.'
+          : 'Resultado: Sin incidencias registradas. Toda la mercadería revisada se encuentra conforme.');
       } else {
         if (damaged.length) {
           lines.push('1. PRODUCTOS DAÑADOS:');
@@ -5284,28 +5767,23 @@ Reglas obligatorias:
 
       const pushRow = (arr) => rows.push(arr.map(csvCell).join(','));
 
-      damaged.forEach(({ item, prog, st }) => {
-        pushRow([
-          otNum, fecha, 'DANADO', 'EN_OT', (ZONES[item.zone] || ZONES.Z).short, item.linea, item.posicion,
-          item.codigo, item.nombre, item.presentacion, item.meta, prog.buenos,
-          prog.danados, st.faltante || 0, st.sobrante || 0, prog.motivo || '', prog.nota || ''
-        ]);
-      });
-
-      missing.forEach(({ item, prog, st }) => {
-        pushRow([
-          otNum, fecha, 'FALTANTE', 'EN_OT', (ZONES[item.zone] || ZONES.Z).short, item.linea, item.posicion,
-          item.codigo, item.nombre, item.presentacion, item.meta, prog.buenos,
-          prog.danados, st.faltante, 0, prog.motivo || '', prog.nota || ''
-        ]);
-      });
-
-      surplusInOt.forEach(({ item, prog, st }) => {
-        pushRow([
-          otNum, fecha, 'SOBRANTE', 'EN_OT', (ZONES[item.zone] || ZONES.Z).short, item.linea, item.posicion,
-          item.codigo, item.nombre, item.presentacion, item.meta, prog.buenos,
-          prog.danados, 0, st.sobrante, prog.motivo || '', prog.nota || ''
-        ]);
+      // Una fila por producto (así las columnas se pueden sumar en Excel sin contar dos veces)
+      const otRow = (item, prog, st, tipo) => pushRow([
+        otNum, fecha, tipo, 'EN_OT', (ZONES[item.zone] || ZONES.Z).short, item.linea, item.posicion,
+        item.codigo, item.nombre, item.presentacion, item.meta, prog.buenos,
+        prog.danados, st.code === 'faltante' ? st.faltante : 0, st.sobrante || 0, prog.motivo || '', prog.nota || ''
+      ]);
+      const listed = new Set();
+      [...damaged, ...missing, ...surplusInOt].forEach(({ item, prog, st }) => {
+        if (listed.has(item.key)) return;
+        listed.add(item.key);
+        const tipo = [
+          prog.danados > 0 ? 'DANADO' : '',
+          st.code === 'faltante' ? 'FALTANTE' : '',
+          st.code === 'sobrante' ? 'SOBRANTE' : '',
+          st.isReviewed ? '' : 'PENDIENTE'
+        ].filter(Boolean).join(' + ');
+        otRow(item, prog, st, tipo);
       });
 
       surplusExtra.forEach(ex => {
@@ -5322,11 +5800,7 @@ Reglas obligatorias:
         state.ot.items.forEach(item => {
           const prog = getProgressForKey(item.key);
           const st = evaluateItemStatus(item, prog);
-          pushRow([
-            otNum, fecha, st.label, 'EN_OT', (ZONES[item.zone] || ZONES.Z).short, item.linea, item.posicion,
-            item.codigo, item.nombre, item.presentacion, item.meta, prog.buenos,
-            prog.danados, st.faltante || 0, st.sobrante || 0, prog.motivo || '', prog.nota || ''
-          ]);
+          otRow(item, prog, st, st.label);
         });
       }
 
@@ -5343,7 +5817,8 @@ Reglas obligatorias:
         a.click();
         document.body.removeChild(a);
         URL.revokeObjectURL(url);
-        showToast(`Excel (.CSV) de OT ${otNum} descargado`);
+        const open = computeOtStats(state.ot.items, state.reversoProgress, []).pendingSkus;
+        showToast(`Excel (.CSV) de OT ${otNum} descargado${open ? ` (parcial: faltan ${open})` : ''}`);
       } catch (err) {
         showToast('No se pudo exportar el archivo CSV');
       }
@@ -5554,7 +6029,7 @@ Reglas obligatorias:
         if (inp.value === inp.defaultValue) return;
         inp.defaultValue = inp.value;
         const field = inp.dataset.revInput;
-        const key = inp.dataset.key;
+        const key = currentItemKey(inp.dataset.key);
         const val = Math.max(0, parseInt(inp.value, 10) || 0);
         if (getProgressForKey(key)[field] !== val) {
           updateItemProgress(key, p => { p[field] = val; }, { skipRender: true });
@@ -5572,7 +6047,7 @@ Reglas obligatorias:
         const btn = e.target.closest('[data-rev-action]');
         if (!btn) return;
         const action = btn.dataset.revAction;
-        const key = btn.dataset.key;
+        const key = currentItemKey(btn.dataset.key);
 
         // Si quedó una cantidad escrita sin confirmar (p. ej. en iPhone), se guarda antes de la acción
         const editing = document.activeElement;
@@ -5581,7 +6056,9 @@ Reglas obligatorias:
           editing.blur();
         }
 
-        if (action === 'inc') {
+        if (action === 'edit-pos') {
+          openEditPosModal(key);
+        } else if (action === 'inc') {
           updateItemProgress(key, p => { p.buenos += 1; });
         } else if (action === 'dec') {
           updateItemProgress(key, p => { p.buenos = Math.max(0, p.buenos - 1); });
@@ -5829,6 +6306,42 @@ Reglas obligatorias:
       });
       document.getElementById('btnExportCsv').addEventListener('click', exportIncidentsCsv);
 
+      // Fase 5 (paso 2): modal ✎ Pos.
+      const editPosModalEl = document.getElementById('editPosModal');
+      const editPosInputEl = document.getElementById('editPosInput');
+      document.getElementById('btnCloseEditPos').addEventListener('click', closeEditPosModal);
+      document.getElementById('btnCancelEditPos').addEventListener('click', closeEditPosModal);
+      document.getElementById('btnSaveEditPos').addEventListener('click', submitEditPos);
+      editPosModalEl.addEventListener('click', e => {
+        if (e.target === editPosModalEl) closeEditPosModal();
+      });
+      editPosInputEl.addEventListener('input', updateEditPosPreview);
+      editPosInputEl.addEventListener('keydown', e => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          submitEditPos();
+        }
+      });
+
+      // Al tocar una casilla de cantidad se selecciona su número, así lo que se escriba
+      // lo reemplaza (evita que al querer 5 quede 50)
+      let justFocusedQty = null;
+      document.addEventListener('focusin', e => {
+        if (!e.target.matches('input[type="number"]')) return;
+        justFocusedQty = e.target;
+        e.target.select();
+      });
+      document.addEventListener('click', e => {
+        if (e.target === justFocusedQty) e.target.select(); // el toque coloca el cursor: se vuelve a seleccionar
+        justFocusedQty = null;
+      }, true);
+      // En iPhone esa selección puede no funcionar: al escribir una cifra junto al "0", queda solo la cifra
+      document.addEventListener('input', e => {
+        const inp = e.target;
+        if (!inp.matches('input[type="number"]') || !/^\d$/.test(e.data || '')) return;
+        if (inp.value === `${e.data}0` || inp.value === `0${e.data}`) inp.value = e.data;
+      }, true);
+
       // Fase 5 (1C): botones del banner de cierre de OT
       const revCompleteBannerEl = document.getElementById('revCompleteBanner');
       if (revCompleteBannerEl) {
@@ -6028,6 +6541,7 @@ Reglas obligatorias:
           closeJsonModal();
           closeHistoryModal();
           closeExtraModal();
+          closeEditPosModal();
         } else if (e.key === '/' && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA') {
           e.preventDefault();
           if (state.activeTab === 'buscador') document.getElementById('searchInput').focus();
